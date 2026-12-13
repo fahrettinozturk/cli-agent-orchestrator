@@ -32,6 +32,16 @@ vi.mock('@xterm/xterm', () => ({
     onData(callback: (data: string) => void) { this.onDataCallback = callback }
     attachCustomKeyEventHandler() {}
     getSelection() { return '' }
+    buffer = {
+      active: {
+        length: 3,
+        getLine: (y: number) => [
+          { isWrapped: false, translateToString: (trim?: boolean) => (trim ? '$ echo hi' : '$ echo hi   ') },
+          { isWrapped: false, translateToString: () => 'hi' },
+          { isWrapped: false, translateToString: () => '' },
+        ][y],
+      },
+    }
   },
 }))
 vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit = fit } }))
@@ -272,5 +282,13 @@ describe('createXtermSession', () => {
     expect(remove.mock.calls.map(([type]) => type)).toEqual(expect.arrayContaining([
       'touchstart', 'touchmove', 'touchend', 'touchcancel',
     ]))
+  })
+
+  it('getText reads the buffer as plain lines and sends nothing to the terminal', () => {
+    const s = createXtermSession('t1')
+    const before = FakeSocket.last.sent.length
+    expect(s.getText()).toBe('$ echo hi\nhi')
+    expect(FakeSocket.last.sent).toHaveLength(before)
+    s.dispose()
   })
 })

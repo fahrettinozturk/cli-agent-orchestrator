@@ -12,6 +12,7 @@ import { useModalPresence } from './useModalPresence'
 import { StatusBadge } from './StatusBadge'
 import { STATUS_CONFIG, UNKNOWN_CONFIG } from '../status.generated'
 import { createXtermSession } from './terminal/xtermSession'
+import { CopyTerminalButton } from './terminal/CopyTerminalButton'
 import { TerminalPool } from '../workspace/terminalPool'
 import { ATTENTION_LABEL, Attention, strongest, summaryStatus } from '../workspace/attention'
 import { EMPTY_LAYOUT, PaneCount } from '../workspace/layout'
@@ -121,6 +122,8 @@ function Pane({
         ) : (
           <span className="text-xs text-gray-500">Empty pane</span>
         )}
+        <div className="flex items-center gap-1 shrink-0">
+        {terminal && <CopyTerminalButton compact getText={() => pool.get(terminal.id)?.getText()} />}
         {canClose && (
           <button
             onClick={e => { e.stopPropagation(); onClose() }}
@@ -131,6 +134,7 @@ function Pane({
             <X size={14} />
           </button>
         )}
+        </div>
       </div>
       <div className="relative flex-1 min-h-0" style={{ background: '#0d1117' }}>
         <div ref={hostRef} className="absolute inset-0" />

@@ -78,6 +78,11 @@ export class TerminalPool {
     for (const session of this.sessions.values()) session.setFontSize(px)
   }
 
+  /** The live session for `terminalId`, without showing it or changing the LRU order. */
+  get(terminalId: string): XtermSession | undefined {
+    return this.sessions.get(terminalId)
+  }
+
   has(terminalId: string): boolean {
     return this.sessions.has(terminalId)
   }

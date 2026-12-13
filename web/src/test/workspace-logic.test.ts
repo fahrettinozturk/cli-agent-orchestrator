@@ -109,7 +109,7 @@ describe('TerminalPool', () => {
   function fakeFactory() {
     const made: Record<string, Omit<XtermSession, 'closed'> & { closed: boolean; dispose: ReturnType<typeof vi.fn> }> = {}
     const factory = vi.fn((id: string, _fontSize?: number) => {
-      const s = { terminalId: id, element: document.createElement('div'), closed: false, fit: vi.fn(), focus: vi.fn(), setFontSize: vi.fn(), dispose: vi.fn() }
+      const s = { terminalId: id, element: document.createElement('div'), closed: false, fit: vi.fn(), focus: vi.fn(), setFontSize: vi.fn(), getText: () => '', dispose: vi.fn() }
       made[id] = s
       return s
     })

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { X, Terminal as TermIcon } from 'lucide-react'
-import { createXtermSession } from './terminal/xtermSession'
+import { createXtermSession, type XtermSession } from './terminal/xtermSession'
+import { CopyTerminalButton } from './terminal/CopyTerminalButton'
 import { useModalPresence } from './useModalPresence'
 
 interface TerminalViewProps {
@@ -13,17 +14,20 @@ interface TerminalViewProps {
 export function TerminalView({ terminalId, provider, agentProfile, onClose }: TerminalViewProps) {
   useModalPresence()
   const containerRef = useRef<HTMLDivElement>(null)
+  const sessionRef = useRef<XtermSession | null>(null)
 
   useEffect(() => {
     const el = containerRef.current
     if (!el) return
     const session = createXtermSession(terminalId)
+    sessionRef.current = session
     el.appendChild(session.element)
     // Initial fit after layout settles
     const initialFit = requestAnimationFrame(() => session.fit())
     session.focus()
     return () => {
       cancelAnimationFrame(initialFit)
+      if (sessionRef.current === session) sessionRef.current = null
       session.dispose()
     }
   }, [terminalId])
@@ -44,6 +48,7 @@ export function TerminalView({ terminalId, provider, agentProfile, onClose }: Te
           {agentProfile && <span className="text-xs text-emerald-400 bg-emerald-900/30 px-2 py-0.5 rounded-sm">{agentProfile}</span>}
         </div>
         <div className="flex items-center gap-3">
+          <CopyTerminalButton getText={() => sessionRef.current?.getText()} />
           <span className="text-[10px] text-gray-600">Click X to close</span>
           <button
             onClick={onClose}

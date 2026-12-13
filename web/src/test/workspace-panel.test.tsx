@@ -13,7 +13,7 @@ vi.mock('../components/terminal/xtermSession', () => ({
     fontSizes[id] = fontSize
     const element = document.createElement('div')
     element.dataset.terminal = id
-    return { terminalId: id, element, closed: false, fit: () => {}, focus: () => {}, setFontSize: (px: number) => { fontSizes[id] = px }, dispose: () => element.remove() }
+    return { terminalId: id, element, closed: false, fit: () => {}, focus: () => {}, setFontSize: (px: number) => { fontSizes[id] = px }, getText: () => `output of ${id}\nsecond line`, dispose: () => element.remove() }
   },
 }))
 
@@ -89,6 +89,21 @@ describe('WorkspacePanel', () => {
     expect(within(tabs).getByRole('tab', { name: /developer/ })).toHaveAttribute('aria-selected', 'false')
     await waitFor(() => expect(created).toEqual(['a1']))
     expect(screen.getByTestId('pane-0').querySelector('[data-terminal="a1"]')).not.toBeNull()
+  })
+
+  it('copies the pane terminal output from its header', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    try {
+      render(<WorkspacePanel />)
+      await waitFor(() => expect(created).toEqual(['a1']))
+      const pane = screen.getByTestId('pane-0')
+      fireEvent.click(within(pane).getByRole('button', { name: 'Copy terminal output' }))
+      expect(await within(pane).findByText('Copied')).toBeInTheDocument()
+      expect(writeText).toHaveBeenCalledWith('output of a1\nsecond line')
+    } finally {
+      Reflect.deleteProperty(navigator, 'clipboard')
+    }
   })
 
   it('click shows an agent in the focused pane; shift+click opens it in a split', async () => {

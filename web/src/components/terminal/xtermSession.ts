@@ -24,7 +24,42 @@ export interface XtermSession {
   readonly closed: boolean
   /** Change the font size; refits so rows/cols follow (and tmux with them). */
   setFontSize: (px: number) => void
+  /** The scrollback and screen as plain text, for Copy terminal output. */
+  getText: () => string
   dispose: () => void
+}
+
+/** The slice of xterm's IBuffer that bufferText reads. */
+export interface TextBuffer {
+  readonly length: number
+  getLine(y: number): { readonly isWrapped: boolean; translateToString(trimRight?: boolean): string } | undefined
+}
+
+/**
+ * A terminal buffer as plain text: one line per logical line, so a line xterm
+ * soft-wrapped at the terminal's width is joined back into one, and hard line
+ * breaks stay. xterm stores characters, not the escape sequences that drew them,
+ * so the text has no colours or cursor codes. Trailing spaces and the empty rows
+ * below the last output are dropped.
+ */
+export function bufferText(buffer: TextBuffer): string {
+  const lines: string[] = []
+  let current = ''
+  for (let y = 0; y < buffer.length; y++) {
+    const line = buffer.getLine(y)
+    if (!line) continue
+    // Keep the row's full width when the next row continues it, so a space at
+    // the wrap point is not lost.
+    const continues = !!buffer.getLine(y + 1)?.isWrapped
+    current += line.translateToString(!continues)
+    if (!continues) {
+      lines.push(current)
+      current = ''
+    }
+  }
+  if (current) lines.push(current)
+  while (lines.length && lines[lines.length - 1] === '') lines.pop()
+  return lines.join('\n')
 }
 
 export const DEFAULT_FONT_SIZE = 14
@@ -194,6 +229,8 @@ export function createXtermSession(terminalId: string, fontSize = DEFAULT_FONT_S
       term.options.fontSize = px
       fit()
     },
+    // Reads xterm's buffer only: nothing is written to the socket.
+    getText: () => bufferText(term.buffer.active),
     dispose: () => {
       if (disposed) return
       disposed = true
