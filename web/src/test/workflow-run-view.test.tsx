@@ -717,6 +717,31 @@ describe('RunResultPanel shows the last step\'s output', () => {
     await screen.findByText('completed')
   })
 
+  it('shows a completed run\'s full report, not marked partial', async () => {
+    const report = { status: 'APPROVED', summary: 'all stages passed', report_path: '/tmp/r.md' }
+    vi.spyOn(api, 'getWorkflowRunResult').mockResolvedValue({ ...result, output: report, output_partial: false })
+    render(<RunResultPanel runId="run-1" terminal state="completed" />)
+    const box = await screen.findByLabelText('Run report')
+    expect(box).toHaveTextContent('"summary": "all stages passed"')
+    expect(screen.queryByText(/partial/)).toBeNull()
+    expect(screen.getByText('/tmp/r.md')).toBeInTheDocument()
+  })
+
+  it.each(['failed', 'cancelled'])('shows a %s run\'s report marked partial', async state => {
+    const report = { status: 'REJECTED', problem: { message: 'plan rejected by human' } }
+    vi.spyOn(api, 'getWorkflowRunResult').mockResolvedValue({ ...result, state, output: report, output_partial: true })
+    render(<RunResultPanel runId="run-1" terminal state={state} />)
+    expect(await screen.findByLabelText('Run report')).toHaveTextContent('plan rejected by human')
+    expect(screen.getByText('partial: the run did not complete')).toBeInTheDocument()
+  })
+
+  it('shows no run report when the run printed none', async () => {
+    vi.spyOn(api, 'getWorkflowRunResult').mockResolvedValue(result)
+    render(<RunResultPanel runId="run-1" terminal state="completed" />)
+    await screen.findByText('completed')
+    expect(screen.queryByTestId('run-report')).toBeNull()
+  })
+
   it('stays hidden while the run is going', () => {
     const read = vi.spyOn(api, 'getWorkflowRunResult')
     const { container } = render(

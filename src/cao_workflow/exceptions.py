@@ -44,12 +44,13 @@ class ShimHTTPError(ShimError):
     A non-empty string ``detail.kind`` renders beside the status, followed by a
     non-empty string ``detail.message`` when present; otherwise the exact fallback
     is ``run-step returned HTTP <status>``. The original ``.body`` is never altered.
+    ``await_approval`` names its own call (``approval gate returned HTTP <status>``).
     """
 
-    def __init__(self, status: int, body: str) -> None:
+    def __init__(self, status: int, body: str, *, operation: str = "run-step") -> None:
         self.status = status
         self.body = body
-        message = f"run-step returned HTTP {status}"
+        message = f"{operation} returned HTTP {status}"
         try:
             payload = json.loads(body)
         except (ValueError, TypeError, RecursionError):
@@ -64,4 +65,24 @@ class ShimHTTPError(ShimError):
                     detail_message = detail.get("message")
                     if isinstance(detail_message, str) and detail_message:
                         message += f": {detail_message}"
+        super().__init__(message)
+
+
+class PlanRejectedError(ShimError):
+    """A human rejected the content at an ``await_approval`` gate.
+
+    Let it end the script: the run then fails, and nothing after the gate runs. Catching it does
+    not reopen the way: the server refuses every further step of a run with a rejected gate.
+    ``.gate_id``, ``.decided_by`` and ``.reason`` say who rejected it and why.
+    """
+
+    def __init__(self, gate_id: str, decided_by: "str | None", reason: "str | None") -> None:
+        self.gate_id = gate_id
+        self.decided_by = decided_by
+        self.reason = reason
+        message = f"approval gate '{gate_id}' was rejected"
+        if decided_by:
+            message += f" by {decided_by}"
+        if reason:
+            message += f": {reason}"
         super().__init__(message)

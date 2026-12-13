@@ -568,10 +568,12 @@ So there are two machine shapes, chosen by invocation:
 | `cao workflow result <id>` | the full `WorkflowRunResult` |
 | `cao workflow status <id>` | a mid-run snapshot |
 
-Note that no run-level `output` field is returned by `result`, `status`, or the
-`workflow_result` / `workflow_wait` MCP tools: run-level output is not journaled, so it is
-only available from the blocking `run --wait` path. Per-step outputs are always present on
-`steps[].output`.
+A script run's run-level report (the last `emit_output` / `CAO_WORKFLOW_OUTPUT:` line)
+is journaled on every terminal state, so `result` and the web UI's run page show it as
+`output`. It is kept when the script exits non-zero, times out or is cancelled, and is
+then flagged `output_partial: true`. A resumed run clears the previous attempt's report.
+A report printed by a run that was still going when the server stopped is lost. `status`
+does not carry it. Per-step outputs are always present on `steps[].output`.
 
 Choose the shape by how the run is triggered, because the client-side ceilings differ:
 
@@ -889,6 +891,19 @@ before assuming a verb and a tool with similar names do the same thing:
 > reports the existing record when it finds one). An MCP grant tool would let an agent approve the
 > plan it just wrote, which is precisely what the approval gate exists to prevent. An agent that meets
 > a refusal should call `workflow_plan_approval` and ask the human to run `cao workflow approve`.
+
+## Human approval inside a run (script tier)
+
+A Python workflow can pause partway, for example after an architect writes a
+plan, until a human approves the plan on the run's page in the Web UI. The
+script calls `cao_workflow.await_approval(gate_id, content)`. Approve lets the
+same run go on; Reject stops it, and the server starts no further step of that
+run. The approval is bound to the exact content and the run's working
+directory. Deciding needs the human approval key, which agents never receive;
+`cao-server` prints a link carrying it at startup. This is separate from plan
+approval below, which approves the script and its inputs before a run starts.
+See [Pausing for a human](workflow-scripts-authoring-guide.md#pausing-for-a-human-await_approval)
+and [Who can approve](workflow-scripts-authoring-guide.md#who-can-approve).
 
 ## Plan approval (script tier)
 

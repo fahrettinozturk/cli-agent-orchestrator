@@ -1322,6 +1322,11 @@ WORKFLOW_SCRIPT_TERM_GRACE = 5.0  # SIGTERM->SIGKILL grace (BR-10/11, NFR-REL-1)
 # the reap+grace envelope (tech-stack-decisions B3 fix). 8700 + 5 = 8705 <= 8820.
 WORKFLOW_SCRIPT_TIMEOUT = 8700.0
 WORKFLOW_SCRIPT_LOG_CAP = 256 * 1024  # per-stream tail cap, bytes (BR-24/25, Q7=A)
+# Cap on a script run's persisted run-level output (its final report, the last
+# ``CAO_WORKFLOW_OUTPUT:`` document). Matches the stdout tail cap the sentinel is read
+# from, so any report that survived capture also survives persistence. A larger
+# re-serialised document is stored as a small placeholder instead of truncated.
+WORKFLOW_RUN_OUTPUT_MAX_BYTES = WORKFLOW_SCRIPT_LOG_CAP
 WORKFLOW_SCRIPT_SCRATCH_DIR = CAO_HOME_DIR / "workflow-script-scratch"  # 0o700 (BR-30)
 
 # =============================================================================

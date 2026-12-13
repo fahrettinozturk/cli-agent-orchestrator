@@ -1971,6 +1971,50 @@ def test_result_body_has_no_run_level_output_key(client, read_surface_db):
     assert body["steps"][0]["output"] == {"per_step": "kept"}
 
 
+@pytest.mark.parametrize(
+    "state, partial",
+    [
+        (RunState.COMPLETED.value, False),
+        (RunState.FAILED.value, True),
+        (RunState.CANCELLED.value, True),
+    ],
+)
+def test_result_body_returns_a_persisted_run_report_with_its_partial_flag(
+    client, read_surface_db, state, partial
+):
+    """A script run's persisted final report reaches ``/result`` on every terminal state.
+
+    A rejected, blocked or retry-exhausted run ends FAILED; its report must still be
+    readable, flagged ``output_partial`` so it is never taken for a completed run's.
+    """
+    _seed_run(
+        f"report-{state}",
+        state,
+        "2026-08-01T00:00:00Z",
+        finished_at="2026-08-01T00:00:10Z",
+        tier="python",
+    )
+    report = {"status": "REJECTED", "summary": "plan rejected", "stages": [1, 2]}
+    workflow_journal.update_run_output(f"report-{state}", json.dumps(report))
+    body = client.get(f"/workflows/runs/report-{state}/result").json()
+    assert body["output"] == report
+    assert body["output_partial"] is partial
+
+
+def test_result_body_accepts_a_non_object_run_report(client, read_surface_db):
+    _seed_run("report-list", RunState.COMPLETED.value, "2026-08-01T00:00:00Z", tier="python")
+    workflow_journal.update_run_output("report-list", json.dumps(["a", "b"]))
+    assert client.get("/workflows/runs/report-list/result").json()["output"] == ["a", "b"]
+
+
+def test_a_corrupt_run_report_degrades_to_no_key(client, read_surface_db):
+    _seed_run("report-bad", RunState.FAILED.value, "2026-08-01T00:00:00Z", tier="python")
+    workflow_journal.update_run_output("report-bad", "{not json")
+    resp = client.get("/workflows/runs/report-bad/result")
+    assert resp.status_code == 200
+    assert "output" not in resp.json() and "output_partial" not in resp.json()
+
+
 def test_workflow_run_result_model_still_carries_output(client):
     """FR-4.4: the field stays ON THE MODEL — only the async READ surface drops it.
 

@@ -1,0 +1,305 @@
+// HumanGatePanel: a Python run's human approval gates, on its run page.
+//
+// A script that calls `await_approval(gate_id, content)` pauses there, and its
+// run stays running. This panel shows what it waits on (the content, such as an
+// architect's plan, the run's working directory and its plan id) with Approve
+// and Reject. The decision is sent with the binding of the gate as shown, so it
+// applies to exactly that content and directory: if the script asked again with
+// something else in the meantime, the server refuses it and the panel shows the
+// new version. Rejecting asks once more first. A rejected gate stops the run;
+// the server starts no further step of it.
+//
+// A run can stop while it waits (it reaches its wall-clock bound, or the server
+// restarts). Its gate can still be decided; "Approve & resume" then approves and
+// resumes the run, whose earlier steps replay their stored answers.
+//
+// Decided gates stay listed, one line each, with their content behind a toggle.
+//
+// Deciding needs the human approval key, which agents never hold. A browser gets
+// it by opening the link cao-server prints at startup (`#approval=<key>`); until
+// then the buttons are replaced by a field to paste the key. A refused key is
+// forgotten so the field comes back.
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { CircleCheck, CircleX, ShieldCheck } from 'lucide-react'
+import { api, type HumanGate } from '../../api'
+import { getApprovalKey, setApprovalKey } from '../../auth'
+import { useStore } from '../../store'
+
+/** How often a live run's gates are re-read: the run page's own refresh. */
+export const GATE_REFRESH_MS = 5000
+
+interface HumanGatePanelProps {
+  runId: string
+  tier: string | null | undefined
+  runEnded: boolean
+  /** Resume the run, when its state allows; used after approving a gate of a stopped run. */
+  onResume: (() => Promise<void>) | null
+}
+
+function when(iso: string | null): string {
+  if (!iso) return ''
+  const t = Date.parse(iso)
+  return Number.isNaN(t) ? iso : new Date(t).toLocaleString()
+}
+
+export function HumanGatePanel({ runId, tier, runEnded, onResume }: HumanGatePanelProps) {
+  const showNotice = useStore(s => s.showWorkflowNotice)
+  const [gates, setGates] = useState<HumanGate[]>([])
+  const [live, setLive] = useState(false)
+  const isScript = tier === 'script'
+
+  // A slow answer for an earlier run must not land on this one.
+  const current = useRef(runId)
+  current.current = runId
+  const load = useCallback(async () => {
+    const asked = runId
+    try {
+      const list = await api.listRunGates(asked)
+      if (current.current !== asked) return
+      setGates(Array.isArray(list?.gates) ? list.gates : [])
+      setLive(!!list?.live)
+    } catch { /* keep the last list; the run page shows run errors */ }
+  }, [runId])
+
+  useEffect(() => {
+    setGates([])
+    setLive(false)
+  }, [runId])
+
+  useEffect(() => {
+    if (!isScript) return
+    void load()
+    if (runEnded) return
+    const interval = setInterval(() => void load(), GATE_REFRESH_MS)
+    return () => clearInterval(interval)
+  }, [isScript, runEnded, load])
+
+  if (!isScript || gates.length === 0) return null
+  return (
+    <div className="shrink-0 space-y-2 border-b border-gray-800 px-5 py-3" data-testid="human-gates">
+      {gates.map(gate =>
+        gate.state === 'pending' ? (
+          <PendingGate
+            key={gate.gate_id}
+            gate={gate}
+            live={live}
+            onResume={!live && runEnded ? onResume : null}
+            onDecided={load}
+            showNotice={showNotice}
+          />
+        ) : (
+          <DecidedGate key={gate.gate_id} gate={gate} />
+        ),
+      )}
+    </div>
+  )
+}
+
+function PendingGate({
+  gate,
+  live,
+  onResume,
+  onDecided,
+  showNotice,
+}: {
+  gate: HumanGate
+  live: boolean
+  onResume: (() => Promise<void>) | null
+  onDecided: () => Promise<void>
+  showNotice: (n: { type: 'success' | 'error' | 'info'; message: string }) => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [confirmReject, setConfirmReject] = useState(false)
+  const [reason, setReason] = useState('')
+  const [hasKey, setHasKey] = useState(() => getApprovalKey() !== null)
+  const [keyDraft, setKeyDraft] = useState('')
+  const name = gate.title || gate.gate_id
+
+  const saveKey = () => {
+    if (setApprovalKey(keyDraft)) {
+      setKeyDraft('')
+      setHasKey(getApprovalKey() !== null)
+    } else {
+      showNotice({ type: 'error', message: 'This browser could not store the approval key' })
+    }
+  }
+
+  // The binding travels with the content it was read with, so the decision is
+  // about what is on screen now.
+  const decide = async (decision: 'approve' | 'reject') => {
+    if (busy) return
+    setBusy(true)
+    try {
+      await api.decideRunGate(gate.run_id, gate.gate_id, {
+        decision,
+        binding: gate.binding,
+        ...(reason.trim() ? { reason: reason.trim() } : {}),
+      })
+      if (decision === 'approve') {
+        showNotice({ type: 'success', message: `Approved ${name}. The workflow goes on.` })
+        if (onResume) await onResume()
+      } else {
+        showNotice({ type: 'info', message: `Rejected ${name}. The workflow will not go on to implementation.` })
+      }
+    } catch (e: any) {
+      if (e?.kind === 'approval_key_invalid') {
+        setApprovalKey(null)
+        setHasKey(false)
+      }
+      const message = e?.kind === 'gate_changed'
+        ? `${name} changed since it was shown. Review the new version.`
+        : e?.kind === 'approval_key_invalid'
+          ? 'The approval key was refused. Open the approval link cao-server printed at startup, or paste the key again.'
+          : e?.detail || e?.message || 'Could not record the decision'
+      showNotice({ type: 'error', message })
+    } finally {
+      setBusy(false)
+      setConfirmReject(false)
+      await onDecided()
+    }
+  }
+
+  return (
+    <section
+      role="alert"
+      aria-label={`Approval needed: ${name}`}
+      className="space-y-2 rounded-lg border border-amber-700/60 bg-amber-950/30 px-3 py-2"
+    >
+      <div className="flex items-start gap-2">
+        <ShieldCheck size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-amber-300" />
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <p className="text-sm font-medium text-amber-200">{name} needs your approval</p>
+          <p className="text-xs text-gray-400">
+            {live
+              ? 'The workflow is paused here. Nothing after this point runs until you decide.'
+              : 'The run stopped while it waited. Approving resumes it; the steps before this point replay their stored answers.'}
+          </p>
+        </div>
+      </div>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-xs">
+        <dt className="text-gray-500">Working directory</dt>
+        <dd>
+          <code className="break-all font-mono text-gray-200" data-testid="gate-working-directory">
+            {gate.working_directory ?? "cao-server's working directory"}
+          </code>
+        </dd>
+        {gate.plan_id && (
+          <>
+            <dt className="text-gray-500">Plan id</dt>
+            <dd><code className="break-all font-mono text-gray-400">{gate.plan_id}</code></dd>
+          </>
+        )}
+        <dt className="text-gray-500">Asked</dt>
+        <dd className="text-gray-400">{when(gate.requested_at)}</dd>
+      </dl>
+      <pre
+        tabIndex={0}
+        aria-label={`${name} to review`}
+        className="max-h-[24rem] overflow-auto whitespace-pre-wrap break-words rounded-md border border-gray-800 bg-gray-950 p-3 font-mono text-xs text-gray-200"
+      >
+        {gate.content}
+      </pre>
+      <label className="block">
+        <span className="text-xs text-gray-400">Note (optional)</span>
+        <input
+          value={reason}
+          onChange={e => setReason(e.target.value)}
+          maxLength={2000}
+          placeholder="Why, for the run's record"
+          className="mt-1 w-full rounded-lg border border-gray-700 bg-gray-900 px-2 py-1 text-sm text-gray-200"
+        />
+      </label>
+      <div className="flex flex-wrap items-center gap-2">
+        {!hasKey ? (
+          <form
+            className="flex w-full flex-wrap items-end gap-2"
+            onSubmit={e => { e.preventDefault(); saveKey() }}
+          >
+            <label className="min-w-[16rem] flex-1">
+              <span className="text-xs text-gray-400">
+                Approval key: open the approval link cao-server printed when it started, or paste the key here.
+                Agents never hold this key, so only you can approve.
+              </span>
+              <input
+                type="password"
+                autoComplete="off"
+                value={keyDraft}
+                onChange={e => setKeyDraft(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-gray-700 bg-gray-900 px-2 py-1 font-mono text-sm text-gray-200"
+              />
+            </label>
+            <button
+              type="submit"
+              disabled={!keyDraft.trim()}
+              className="rounded-lg border border-gray-700 px-3 py-1.5 text-sm text-gray-200 hover:text-white disabled:opacity-50"
+            >
+              Use key
+            </button>
+          </form>
+        ) : confirmReject ? (
+          <>
+            <span className="text-xs text-red-300">Reject {name}? The workflow stops and implementation does not start.</span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void decide('reject')}
+              className="rounded-lg bg-red-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-600 disabled:opacity-50"
+            >
+              Confirm reject
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmReject(false)}
+              className="rounded-lg border border-gray-700 px-3 py-1.5 text-sm text-gray-300 hover:text-white disabled:opacity-50"
+            >
+              Keep reviewing
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void decide('approve')}
+              className="inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-600 disabled:opacity-50"
+            >
+              <CircleCheck size={14} aria-hidden="true" /> {onResume ? 'Approve & resume' : 'Approve'}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmReject(true)}
+              className="inline-flex items-center gap-2 rounded-lg border border-red-800 px-3 py-1.5 text-sm text-red-300 hover:bg-red-950/40 disabled:opacity-50"
+            >
+              <CircleX size={14} aria-hidden="true" /> Reject
+            </button>
+          </>
+        )}
+      </div>
+    </section>
+  )
+}
+
+function DecidedGate({ gate }: { gate: HumanGate }) {
+  const name = gate.title || gate.gate_id
+  const approved = gate.state === 'approved'
+  return (
+    <details className="rounded-lg border border-gray-800 bg-gray-900/40 px-3 py-2 text-xs">
+      <summary className={`cursor-pointer select-none ${approved ? 'text-emerald-300' : 'text-red-300'}`}>
+        {approved ? <CircleCheck size={12} aria-hidden="true" className="mr-1 inline" /> : <CircleX size={12} aria-hidden="true" className="mr-1 inline" />}
+        {name} {approved ? 'approved' : 'rejected'}
+        {gate.decided_by ? ` by ${gate.decided_by}` : ''}
+        {gate.decided_at ? `, ${when(gate.decided_at)}` : ''}
+        {gate.reason ? `: ${gate.reason}` : ''}
+        {!approved && ' — implementation did not start'}
+      </summary>
+      <p className="mt-2 text-gray-500">
+        Working directory: <code className="break-all font-mono text-gray-300">{gate.working_directory ?? "cao-server's working directory"}</code>
+      </p>
+      <pre className="mt-2 max-h-[16rem] overflow-auto whitespace-pre-wrap break-words rounded-md border border-gray-800 bg-gray-950 p-2 font-mono text-gray-300">
+        {gate.content}
+      </pre>
+    </details>
+  )
+}

@@ -18,7 +18,13 @@
  * A relative `--base` such as `./` cannot work for runtime calls and is not
  * supported; use an absolute prefix.
  */
-import { tokenQuery, withAuth } from './auth'
+import { getApprovalKey, tokenQuery, withAuth } from './auth'
+
+/** `X-CAO-Approval-Key` when this browser holds the human approval key, else nothing. */
+function approvalKeyHeader(): Record<string, string> {
+  const key = getApprovalKey()
+  return key ? { 'X-CAO-Approval-Key': key } : {}
+}
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, '')
 
@@ -864,6 +870,40 @@ export interface PlanApproval {
   approved_by?: string
 }
 
+/**
+ * A human approval gate inside a running Python workflow (`await_approval` in
+ * the script). `binding` covers the run, the gate, the content's digest, the
+ * run's working directory and its plan id; a decision names it and applies
+ * only while it is still the gate's binding.
+ */
+export interface HumanGate {
+  run_id: string
+  gate_id: string
+  title: string | null
+  /** What to review, with secrets redacted. */
+  content: string
+  content_sha256: string
+  working_directory: string | null
+  plan_id: string | null
+  run_started_at: string
+  binding: string
+  state: 'pending' | 'approved' | 'rejected'
+  generation: string
+  requested_at: string
+  decided_at: string | null
+  decided_by: string | null
+  reason: string | null
+}
+
+export interface HumanGateList {
+  run_id: string
+  /** The run's script is running on the server now (false once it stopped). */
+  live: boolean
+  gates: HumanGate[]
+}
+
+export type HumanGateDecision = Omit<HumanGate, 'content'> & { changed: boolean }
+
 /** One script-lint finding (server LintFinding). `line` is 1-based. */
 export interface WorkflowLintFinding {
   rule_id: string
@@ -892,9 +932,11 @@ export interface WorkflowStepResult {
 }
 
 /**
- * `GET /workflows/runs/{id}/result` (server WorkflowRunResult). Journal-built, so
- * there is no run-level output; per-step outputs carry what a run emitted. A
- * failed/cancelled run adds `failure_envelope`.
+ * `GET /workflows/runs/{id}/result` (server WorkflowRunResult). Journal-built.
+ * `output` is a script run's final report (its last `CAO_WORKFLOW_OUTPUT:` line),
+ * present only when one was persisted; `output_partial` is true unless the run
+ * completed. Per-step outputs are on `steps`. A failed/cancelled run adds
+ * `failure_envelope`.
  */
 export interface WorkflowRunResult {
   run_id: string
@@ -905,6 +947,8 @@ export interface WorkflowRunResult {
   finished_at?: string | null
   kind?: string | null
   warnings?: string[]
+  output?: unknown
+  output_partial?: boolean
   failure_envelope?: Record<string, unknown>
 }
 
@@ -1539,6 +1583,24 @@ export const api = {
     fetchJSON<WorkflowRunAck>(
       `/workflows/runs/${encodeURIComponent(runId)}/resume`,
       { method: 'POST', timeoutMs: 30000 },
+    ),
+
+  // A Python run's human approval gates, with the content to review.
+  listRunGates: (runId: string) =>
+    fetchJSON<HumanGateList>(`/workflows/runs/${encodeURIComponent(runId)}/gates`),
+
+  // Approve or reject a gate. `binding` is the gate's binding as shown: the
+  // server refuses the decision (409 gate_changed) if the content or the
+  // working directory changed since.
+  decideRunGate: (runId: string, gateId: string, body: { decision: 'approve' | 'reject'; binding: string; reason?: string }) =>
+    fetchJSON<HumanGateDecision>(
+      `/workflows/runs/${encodeURIComponent(runId)}/gates/${encodeURIComponent(gateId)}:decide`,
+      {
+        method: 'POST',
+        // The human approval key (never the bearer token alone): see auth.ts.
+        headers: { 'Content-Type': 'application/json', ...approvalKeyHeader() },
+        body: JSON.stringify(body),
+      },
     ),
 
   // A run's retained result (the `cao workflow result` equivalent).

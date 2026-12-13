@@ -13,6 +13,7 @@ import signal
 import stat
 import struct
 import subprocess
+import sys
 import termios
 import threading
 import time
@@ -6732,6 +6733,10 @@ async def run_step(
             require_live_script_run(fence_run_id)
         except OrphanedScriptRunError as e:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+        # A human approval gate of this run that is pending in this generation, or rejected,
+        # stops every further step here. So a script cannot start implementation before, or
+        # despite, the human's decision, even if it catches the rejection.
+        await _refuse_step_behind_human_gate(fence_run_id, fence_generation)
 
     # Mark the job as in-progress before the long-running substrate starts.
     # This is best-effort; a failure here must not block execution. Placed
@@ -8099,6 +8104,274 @@ async def get_workflow_run_plan_endpoint(
         "approved_at": approval.approved_at if approval else None,
         "approved_by": approval.approved_by if approval else None,
     }
+
+
+# --- Human approval gates inside a running script workflow ----------------------------------
+#
+# ``cao_workflow.await_approval`` opens a gate and long-polls the request route below until a human
+# decides in the Web UI. The rules (what a decision is bound to, why rejection is final, why the
+# run-step route enforces it) live in ``services/human_gate.py``.
+
+#: The longest one gate request waits for a decision before answering "pending". The shim asks
+#: again, so this only bounds how long one HTTP request stays open.
+HUMAN_GATE_MAX_WAIT_SECONDS = 30.0
+_HUMAN_GATE_POLL_SECONDS = 0.5
+
+
+class HumanGateRequest(BaseModel):
+    """Body of a script's request to wait at a human approval gate."""
+
+    gate_id: str
+    content: str = Field(description="What the human approves, such as the architect's plan.")
+    title: Optional[str] = None
+    generation: str = Field(description="The script's CAO_WORKFLOW_GENERATION.")
+    wait_seconds: float = Field(default=0.0, ge=0.0, le=HUMAN_GATE_MAX_WAIT_SECONDS)
+
+
+class HumanGateDecisionRequest(BaseModel):
+    """Body of a human's decision on a gate.
+
+    ``binding`` is the gate's binding as the client showed it. The decision applies only while it is
+    still the gate's binding, so the human decides on exactly the content and directory they saw.
+    There is no ``decided_by`` field: it is resolved server-side, as for plan approval.
+    """
+
+    decision: Literal["approve", "reject"]
+    binding: str
+    reason: Optional[str] = Field(default=None, max_length=2000)
+
+
+async def _refuse_step_behind_human_gate(run_id: str, generation: str) -> None:
+    """Refuse a script step (409) while a gate of its run is pending or rejected.
+
+    Fails closed: if the gate store cannot be read, the step is refused with 503 rather than run.
+    """
+    from cli_agent_orchestrator.services import human_gate, workflow_journal
+
+    try:
+        row = await asyncio.to_thread(workflow_journal.get_run, run_id)
+        if row is None or row.tier != "script":
+            return
+        gate = await asyncio.to_thread(human_gate.blocking_gate, run_id, generation, row.started_at)
+    except Exception as e:  # noqa: BLE001 — cannot prove the run may proceed, so it may not
+        logger.error("run_step: could not read human gates for run %s: %s", run_id, e)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="could not read this run's approval gates, so the step was not started",
+        )
+    if gate is None:
+        return
+    if gate.state == human_gate.REJECTED:
+        kind = "plan_rejected"
+        message = (
+            f"gate '{gate.gate_id}' of run '{run_id}' was rejected"
+            + (f" by {gate.decided_by}" if gate.decided_by else "")
+            + "; no further step of this run is started"
+        )
+    else:
+        kind = "awaiting_human_approval"
+        message = (
+            f"gate '{gate.gate_id}' of run '{run_id}' is waiting for a human decision; "
+            "no further step starts until it is approved"
+        )
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={"message": message, "kind": kind, "gate_id": gate.gate_id},
+    )
+
+
+@app.post("/workflows/runs/{run_id}/gates")
+async def request_human_gate_endpoint(
+    run_id: str,
+    body: HumanGateRequest,
+    _scopes: List[str] = Depends(require_any_scope(SCOPE_WRITE, SCOPE_ADMIN)),
+) -> Dict:
+    """Open a human approval gate for a live script run, and wait up to ``wait_seconds`` for a decision.
+
+    Called by ``cao_workflow.await_approval`` from the script, fenced like a run-step call: the
+    generation must be the run's current one, and the run must be live on this server. Answers the
+    gate's state (``pending``, ``approved`` or ``rejected``) and binding, without the content.
+    """
+    from cli_agent_orchestrator.services import human_gate, workflow_journal, workflow_service
+    from cli_agent_orchestrator.services.script_runner import (
+        OrphanedScriptRunError,
+        require_live_script_run,
+    )
+    from cli_agent_orchestrator.services.workflow_service import StaleGenerationError
+
+    try:
+        human_gate.validate_request(body.gate_id, body.content, body.title)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+    row = await asyncio.to_thread(workflow_journal.get_run, run_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown run '{run_id}'")
+    if row.tier != "script":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"run '{run_id}' is tier '{row.tier}'; approval gates apply to script runs only",
+        )
+
+    def _fence() -> None:
+        try:
+            workflow_service.check_generation(run_id, body.generation)
+        except StaleGenerationError as e:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"run '{run_id}': {e}")
+        except KeyError as e:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+
+    _fence()
+    try:
+        require_live_script_run(run_id)
+    except OrphanedScriptRunError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+
+    record = workflow_service.run_registry.get(run_id)
+    working_directory = getattr(record, "working_directory", None)
+    plan_id = approval_gate.plan_id_from_manifest(row.manifest_json)
+    gate = await asyncio.to_thread(
+        lambda: human_gate.request(
+            run_id=run_id,
+            run_started_at=row.started_at,
+            gate_id=body.gate_id,
+            content=body.content,
+            title=body.title,
+            working_directory=working_directory,
+            plan_id=plan_id,
+            generation=body.generation,
+        )
+    )
+    if gate.state == human_gate.PENDING:
+        logger.info("workflow run %s is waiting at approval gate '%s'", run_id, body.gate_id)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + body.wait_seconds
+    while gate.state == human_gate.PENDING:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(_HUMAN_GATE_POLL_SECONDS, remaining))
+        # A resume or cancel bumps the generation: stop waiting on behalf of a fenced-out script.
+        _fence()
+        current = await asyncio.to_thread(human_gate.get, run_id, body.gate_id)
+        if current is None or current.binding != gate.binding:
+            break
+        gate = current
+    return gate.to_dict(include_content=False)
+
+
+@app.get("/workflows/runs/{run_id}/gates")
+async def list_human_gates_endpoint(
+    run_id: str,
+    _scopes: List[str] = Depends(require_any_scope(SCOPE_READ, SCOPE_WRITE, SCOPE_ADMIN)),
+) -> Dict:
+    """The run's human approval gates, with the content to review, oldest first.
+
+    ``live`` says whether the run's script is running on this server now, so a client can tell a
+    run waiting at a gate from one that stopped there (for example at its wall-clock bound) and
+    needs Resume after the decision.
+    """
+    from cli_agent_orchestrator.models.workflow_runtime import RunState
+    from cli_agent_orchestrator.services import human_gate, workflow_journal, workflow_service
+
+    row = await asyncio.to_thread(workflow_journal.get_run, run_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown run '{run_id}'")
+    gates = await asyncio.to_thread(human_gate.list_for_run, run_id, row.started_at)
+    record = workflow_service.run_registry.get(run_id)
+    live = record is not None and getattr(record, "state", None) == RunState.RUNNING
+    return {"run_id": run_id, "live": live, "gates": [g.to_dict() for g in gates]}
+
+
+@app.post("/workflows/runs/{run_id}/gates/{gate_id}:decide")
+async def decide_human_gate_endpoint(
+    run_id: str,
+    gate_id: str,
+    body: HumanGateDecisionRequest,
+    # SCOPE_ADMIN only, like POST /workflows/plans/approve, and no MCP tool calls it: a decision is
+    # a human authorisation act. Do not widen this to cao:write.
+    _scopes: List[str] = Depends(require_any_scope(SCOPE_ADMIN)),
+    approval_key_header: Optional[str] = Header(default=None, alias="X-CAO-Approval-Key"),
+) -> Dict:
+    """Approve or reject a gate's content. Applies only while ``binding`` is the gate's binding.
+
+    Needs the human approval key (``security/approval_key.py``) in ``X-CAO-Approval-Key`` as
+    well as the admin scope, with auth on or off: agents hold the local token (admin) through the
+    tmux env forwarding, so a scope alone cannot tell a human from an agent. 403
+    ``approval_key_invalid`` without the right key, 503 ``approval_key_unavailable`` when the key
+    file cannot be trusted. The key is checked before anything about the run is read.
+
+    409 ``gate_changed`` when the content or directory moved on since the client read it, and 409
+    ``gate_decided`` when the gate already holds the other decision. Repeating the same decision
+    answers ``changed: false``.
+    """
+    from cli_agent_orchestrator.security import approval_key
+    from cli_agent_orchestrator.services import human_gate, workflow_journal
+
+    try:
+        key_ok = await asyncio.to_thread(approval_key.verify, approval_key_header)
+    except approval_key.ApprovalKeyUnavailableError as e:
+        logger.warning("human gate decision refused: %s", e)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"message": str(e), "kind": "approval_key_unavailable"},
+        )
+    if not key_ok:
+        logger.warning(
+            "human gate decision for run %s gate '%s' refused: missing or wrong approval key",
+            run_id,
+            gate_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "message": (
+                    "deciding an approval gate needs the human approval key: open the "
+                    "approval link cao-server printed at startup in this browser"
+                ),
+                "kind": "approval_key_invalid",
+            },
+        )
+
+    row = await asyncio.to_thread(workflow_journal.get_run, run_id)
+    gate = await asyncio.to_thread(human_gate.get, run_id, gate_id)
+    if row is None or gate is None or gate.run_started_at != row.started_at:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"run '{run_id}' has no approval gate '{gate_id}'",
+        )
+    decided_by = approval_provenance.local_account()
+    try:
+        decided, changed = await asyncio.to_thread(
+            lambda: human_gate.decide(
+                run_id=run_id,
+                gate_id=gate_id,
+                binding=body.binding,
+                decision=body.decision,
+                decided_by=decided_by,
+                reason=body.reason,
+            )
+        )
+    except KeyError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except human_gate.GateChangedError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"message": str(e), "kind": "gate_changed"},
+        )
+    except human_gate.GateAlreadyDecidedError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"message": str(e), "kind": "gate_decided"},
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    if changed:
+        logger.info(
+            "workflow run %s gate '%s' %s by %s", run_id, gate_id, decided.state, decided_by
+        )
+    return {**decided.to_dict(include_content=False), "changed": changed}
 
 
 # --- The approval-refusal detail (issue #583 Bolt 3, ``authoring-sequence``) -----------------
@@ -10010,11 +10283,13 @@ async def get_workflow_run_result_endpoint(
     COMPLETED/non-terminal run omits the key, so a successful run's ``--json`` shape
     stays byte-identical (NFR-3).
 
-    NOT returned (PR #525 review): a run-level ``output``. The journal has no column
-    for one, so the key was always null here; it is dropped rather than advertised.
-    Per-step outputs are unaffected and still populate ``steps[].output``. A caller
-    that needs a script run's run-level output must use the blocking
-    ``POST /workflows/runs``, whose live return path carries it.
+    Run-level ``output``: a script run's final report (its last
+    ``CAO_WORKFLOW_OUTPUT:`` document), persisted on every terminal arm. The key is
+    present ONLY when a report was persisted (PR #525's rule: never advertise a key
+    that cannot carry a value), together with ``output_partial`` — ``False`` for a
+    completed run, ``True`` when the run failed, timed out, was cancelled or is
+    still running, so a client never mistakes a partial report for a finished one.
+    Per-step outputs are unaffected and still populate ``steps[].output``.
     """
     from cli_agent_orchestrator.models.workflow_runtime import (
         RunState,
@@ -10069,6 +10344,20 @@ async def get_workflow_run_result_endpoint(
     # value is worse than omitting it — a client feature-detecting on key presence
     # wires up a code path that can never fire.
     body.pop("output", None)
+    # A persisted run-level report is returned (see the docstring). A corrupt
+    # column degrades to no key, like a corrupt step output (RR-3).
+    # Any JSON value is valid run output (the sentinel carries any document), so
+    # this does not use the dict-only ``_json_or_none``.
+    run_output: Any = None
+    raw_run_output = getattr(row, "output_json", None)
+    if raw_run_output is not None:
+        try:
+            run_output = json.loads(raw_run_output)
+        except (TypeError, ValueError):
+            run_output = None
+    if run_output is not None:
+        body["output"] = run_output
+        body["output_partial"] = row.state != RunState.COMPLETED.value
 
     # U9 (FR-7.1): attach the failure envelope ONLY for a terminal-failed/cancelled
     # run (a completed/non-terminal run keeps its byte-identical shape, NFR-3). The
@@ -13225,6 +13514,30 @@ if (WEB_DIST / "index.html").exists():
     app.mount("/", StaticFiles(directory=str(WEB_DIST), html=True), name="web")
 
 
+def _print_approval_link(host: str, port: int) -> None:
+    """Print the browser link that carries the human approval key (once per start).
+
+    Printed to this terminal only, never logged, so the key does not reach the log
+    files. Opening the link once stores the key in that browser; the web UI then
+    sends it with each approval decision. A key file that cannot be trusted is
+    reported instead, and decisions answer 503 until it is fixed.
+    """
+    from cli_agent_orchestrator.security import approval_key
+
+    try:
+        key = approval_key.load_or_create()
+    except approval_key.ApprovalKeyUnavailableError as e:
+        print(f"Human approval is unavailable: {e}", file=sys.stderr, flush=True)
+        return
+    shown_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    print(
+        "Open this link once to approve workflow plans from this browser (keep it private):\n"
+        f"  http://{shown_host}:{port}/#approval={key}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def main():
     """Entry point for cao-server command."""
     import argparse
@@ -13321,6 +13634,7 @@ def main():
     from cli_agent_orchestrator.services.agui.ambient_run import install_uvicorn_exit_hook
 
     install_uvicorn_exit_hook()
+    _print_approval_link(host, port)
     uvicorn.run(
         app,
         host=host,

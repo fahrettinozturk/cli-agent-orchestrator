@@ -58,7 +58,11 @@ emit_output({"reviewed": True})
 - **`emit_output(value)`** prints the run-level `CAO_WORKFLOW_OUTPUT:{json}`
   sentinel line the server scans once your script exits — a one-line
   convenience so you never hand-format the prefix/JSON encoding yourself.
-  It is pure `print()`; no HTTP call, no state.
+  It is pure `print()`; no HTTP call, no state. The last line wins, and it is
+  kept whatever the exit code, so call it before exiting non-zero to leave a
+  report on a failed or rejected run (it is shown as partial). Calling it
+  after each stage leaves a partial report if the run is interrupted. The
+  persisted report is redacted and capped at 256 KiB.
 - **Errors are typed and never retried:** `ShimIdentityError` (identity env
   missing — nothing was attempted), `ShimTransportError` (network failure,
   wraps the underlying `urllib` error), `ShimHTTPError` (non-2xx response,
@@ -67,7 +71,8 @@ emit_output({"reviewed": True})
   `run-step returned HTTP <status> (<kind>): <message>` (omitting the message
   suffix when absent); unstructured responses keep the original
   `run-step returned HTTP <status>` text. All four (`ShimError` plus these
-  three subclasses) are importable from `cao_workflow` directly:
+  three subclasses) are importable from `cao_workflow` directly (so is
+  `PlanRejectedError`, see `await_approval` below):
   `from cao_workflow import run_step, ShimHTTPError`.
 - **`step_id` is required for concurrent fan-out.** If you call `step` or
   `run_step` from more than one thread (e.g. via `concurrent.futures`), pass an
@@ -79,6 +84,93 @@ emit_output({"reviewed": True})
   client-side with a `ShimError` instead of round-tripping an opaque 422. If
   you genuinely need terminal reuse without the identity fence, call the
   HTTP API directly.
+
+## Pausing for a human: `await_approval`
+
+A script can stop and wait until a human approves something, such as an
+architect's plan, before it starts the steps that change files:
+
+```python
+from cao_workflow import await_approval, step
+
+plan = step("codex", "architect", prompt, step_id="architecture", recovery="manual")
+approval = await_approval("plan", plan.output, title="Implementation plan")
+step("claude_code", "developer", f"Implement this plan:\n{plan.output}",
+     step_id="development", recovery="manual")
+```
+
+- **`await_approval(gate_id, content, *, title=None, poll_seconds=25.0) -> Approval`**
+  blocks until a human decides on the run page in the Web UI. The run stays
+  `running` while it waits. The page shows the content, the run's working
+  directory and its plan id, with Approve and Reject. `Approval` carries
+  `.gate_id`, `.binding`, `.decided_by`, `.decided_at` and `.reason`.
+- **Reject raises `PlanRejectedError`** (a `ShimError`, with `.gate_id`,
+  `.decided_by` and `.reason`). Let it end the script. Catching it changes
+  nothing: the server refuses every further step of a run with a rejected
+  gate (`409`, kind `plan_rejected`). While a gate waits, steps of the run are
+  refused too (`409`, kind `awaiting_human_approval`).
+- **An approval covers exactly what was shown.** It is bound to the run, the
+  gate id, the SHA-256 of `content`, the run's working directory and its plan
+  id. If the script asks again with different content, the gate waits for a new
+  decision. If the content changes while the human is deciding, the decision is
+  refused and the page shows the new version. A rejection is final for the run;
+  start a new run for a new plan.
+- **Give the steps before a gate a `step_id`.** A waiting run still counts
+  against the script's wall-clock bound, and a server restart stops it. Its
+  gate can still be decided: **Approve & resume** on the run page approves it and
+  resumes the run. The steps before the gate replay their stored answers, so the
+  content, and with it the approval, stay the same.
+- `gate_id` is 1-64 letters, digits, `_`, `-` or `.`; `content` is non-empty
+  text up to 256 KiB, shown with secrets redacted; `title` is up to 200
+  characters. Errors are the same typed shim errors as `step`, with
+  `ShimHTTPError` reading `approval gate returned HTTP <status>`.
+- Deciding is `POST /workflows/runs/{run_id}/gates/{gate_id}:decide`. It needs
+  `cao:admin` **and** the human approval key in the `X-CAO-Approval-Key`
+  header, with auth on or off. No MCP tool decides a gate. See
+  [Who can approve](#who-can-approve) below.
+- **With bearer auth enabled**, the server gives each script run its own token,
+  `CAO_WORKFLOW_TOKEN` (read + write, never admin, revoked when the run
+  settles). The shim sends it on every call. A script that makes its own HTTP
+  requests to the CAO API (for example to read its gates back) sends
+  `cao_workflow.auth_headers()` with them; with auth off that is `{}`.
+
+### Who can approve
+
+Approval authority is the **human approval key**, a random value in
+`<CAO home>/approval.key` (`~/.aws/cli-agent-orchestrator/approval.key` by
+default), created at 0600 the first time it is needed. `cao-server` prints a
+link carrying it when it starts:
+
+```text
+Open this link once to approve workflow plans from this browser (keep it private):
+  http://127.0.0.1:9889/#approval=<key>
+```
+
+Opening that link once stores the key in the browser's local storage and
+removes it from the address bar; the gate panel can also take the key pasted
+in. The key is in no environment variable, so the tmux forwarding that gives
+agents `CAO_*` variables (and with them `CAO_AUTH_LOCAL_TOKEN`, which carries
+`cao:admin`) does not carry it, and the script's constructed environment does
+not either. An agent or script that calls `:decide` with any token it holds is
+refused with `403 approval_key_invalid`, and the gate stays pending.
+
+What this does not protect against:
+
+- **Processes of the same OS user.** An agent that runs shell commands as you
+  can read `approval.key`, the terminal `cao-server` printed the link to, the
+  browser profile or the CAO database, and could approve that way or write the
+  gate row directly. The boundary is the HTTP API and the credentials CAO hands
+  out. Run agents with a tool sandbox or permission mode that keeps them out of
+  `~/.aws/cli-agent-orchestrator/` if that matters.
+- **Agents still hold the admin token when auth is on.** `CAO_AUTH_LOCAL_TOKEN`
+  is forwarded to agent sessions as before (their MCP tools use admin routes
+  such as terminal cleanup). It no longer approves gates, but it still reaches
+  the other admin routes, including `POST /workflows/plans/approve`.
+- **Anyone with the key or the link.** Do not share the startup output. To
+  rotate the key, delete `approval.key` and restart `cao-server`; every browser
+  then needs the new link.
+- A key file another user can read, or a symlink, is refused (`503
+  approval_key_unavailable`) rather than trusted.
 
 ## YAML vs. script: which tier should this workflow use?
 

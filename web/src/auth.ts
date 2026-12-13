@@ -93,3 +93,49 @@ export function tokenQuery(name: 'token' | 'access_token', hasQuery: boolean): s
   if (!token) return ''
   return `${hasQuery ? '&' : '?'}${name}=${encodeURIComponent(token)}`
 }
+
+// ── Human approval key ────────────────────────────────────────────────────
+//
+// Deciding a workflow's approval gate needs a separate key that agents never
+// hold (the server's `security/approval_key.py`). cao-server prints
+// `http://host:port/#approval=<key>` at startup; opening it once moves the key
+// into localStorage (so every tab of this browser can approve) and strips it
+// from the address bar. It is sent only as `X-CAO-Approval-Key` on a decision.
+
+const APPROVAL_STORAGE_KEY = 'cao.approval.key'
+
+/** The stored approval key, or null. Never throws. */
+export function getApprovalKey(): string | null {
+  try {
+    const value = localStorage.getItem(APPROVAL_STORAGE_KEY)
+    return value && value.trim() ? value.trim() : null
+  } catch {
+    return null
+  }
+}
+
+/** Store (or, with null / empty, clear) the approval key. True when storage holds that state. */
+export function setApprovalKey(key: string | null): boolean {
+  const wanted = key && key.trim() ? key.trim() : null
+  try {
+    if (wanted) localStorage.setItem(APPROVAL_STORAGE_KEY, wanted)
+    else localStorage.removeItem(APPROVAL_STORAGE_KEY)
+  } catch {
+    return false
+  }
+  return getApprovalKey() === wanted
+}
+
+/** Move an `#approval=...` fragment into localStorage and strip it from the URL. */
+export function captureApprovalKeyFromFragment(): boolean {
+  const hash = location.hash
+  if (!hash || hash.length < 2) return false
+  const params = new URLSearchParams(hash.slice(1))
+  const key = params.get('approval')
+  if (!key || !key.trim()) return false
+  if (!setApprovalKey(key)) return false
+  params.delete('approval')
+  const rest = params.toString()
+  history.replaceState(null, '', `${location.pathname}${location.search}${rest ? `#${rest}` : ''}`)
+  return true
+}

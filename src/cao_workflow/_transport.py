@@ -12,6 +12,7 @@ long-poll response.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -21,6 +22,18 @@ from urllib.request import Request, urlopen
 _TRANSPORT_SLACK = 30.0
 
 _BASE_TIMEOUT_DEFAULT = 600.0
+
+
+def auth_headers() -> "dict[str, str]":
+    """``Authorization: Bearer <CAO_WORKFLOW_TOKEN>`` when the server issued one.
+
+    The server puts a per-run, non-admin token in the script's env only when
+    bearer auth is enabled; without it this is ``{}`` and requests stay
+    anonymous, exactly as before. Scripts that make their own requests to the
+    CAO API (status or gate reads) should send these headers too.
+    """
+    token = os.environ.get("CAO_WORKFLOW_TOKEN", "").strip()
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 @dataclass(frozen=True)
@@ -42,7 +55,7 @@ def _post(url: str, body: dict, timeout: "float | None" = None) -> _Response:
     request = Request(
         url,
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **auth_headers()},
         method="POST",
     )
     try:
@@ -59,4 +72,4 @@ def _post(url: str, body: dict, timeout: "float | None" = None) -> _Response:
         return _Response(status=e.code, body=e.read().decode("utf-8"))
 
 
-__all__ = ["_post", "_Response", "_TRANSPORT_SLACK", "URLError"]
+__all__ = ["_post", "_Response", "_TRANSPORT_SLACK", "URLError", "auth_headers"]

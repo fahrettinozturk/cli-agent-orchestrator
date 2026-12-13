@@ -22,6 +22,32 @@
 - In the live terminal, a one-finger vertical swipe sends line-sized wheel events
   through xterm, so tmux mouse mode can scroll its history. Taps still focus the
   keyboard; desktop wheel input and terminal resizing are unchanged.
+- The full-screen terminal header and each Workspace pane header have Copy
+  terminal output. It copies xterm's scrollback and screen as plain text, with
+  soft-wrapped rows joined into one line. It sends nothing to the terminal, and
+  says Copied, Nothing to copy or Copy failed. Over plain HTTP, where browsers
+  withhold the Clipboard API, it falls back to `execCommand('copy')`. It copies
+  only what the browser's xterm holds (10,000 lines of scrollback since the page
+  attached), not tmux's own history
+  (`web/src/components/terminal/CopyTerminalButton.tsx`).
+- A finished run's Result panel shows the script's final report (its last
+  `emit_output`) as the Run report, for completed, failed, rejected, timed-out
+  and cancelled runs; anything but a completed run is marked partial. It comes
+  from `output` / `output_partial` on `GET /workflows/runs/{id}/result`
+  (`workflow_run.output_json`, written by `script_runner._finalize`;
+  `web/src/components/workflow/RunResultPanel.tsx`).
+- A Python run waiting at `await_approval` shows its gate on the run page, under
+  the run bar: the content (such as the architect's plan), the run's working
+  directory, the plan id, a note field, Approve and Reject (which asks again).
+  The decision is sent with the gate's binding as shown; a gate whose content
+  changed meanwhile answers 409 `gate_changed`, and the page shows the new
+  version. Decided gates stay as one line with their content behind a toggle.
+  A run that stopped while it waited offers Approve & resume. Deciding sends
+  the human approval key as `X-CAO-Approval-Key`; the browser gets it from the
+  `#approval=` link `cao-server` prints at startup, or from a field the gate
+  shows until it has one (`security/approval_key.py`, `web/src/auth.ts`)
+  (`web/src/components/workflow/HumanGatePanel.tsx`,
+  `src/cli_agent_orchestrator/services/human_gate.py`).
 - `status_generation` versions the terminal status, but two different prompts
   can share a generation. The phone sends the digest of the server's recent
   output and output generation, plus the server run ID from `/answer-options`.
@@ -85,7 +111,52 @@ npm --prefix web test -- --run src/test/agent-description-views.test.tsx src/tes
 
 Expect the marker on ephemeral terminal rows only.
 
+For human approval gates:
+
+```bash
+uv run pytest -q test/services/test_human_gate.py test/api/test_human_gate_routes.py test/cao_workflow/test_await_approval.py
+cd web && npm test -- src/test/human-gate-panel.test.tsx src/test/auth.test.ts
+```
+
+To see the key enforced against a running server, decide a pending gate with
+no key: expect `403` with kind `approval_key_invalid`, and the gate still
+pending.
+
+```bash
+curl -s -X POST "http://127.0.0.1:9889/workflows/runs/$RUN/gates/plan:decide" \
+  -H 'Content-Type: application/json' -d "{\"decision\":\"approve\",\"binding\":\"$BINDING\"}"
+```
+
+For the run report:
+
+```bash
+uv run pytest -q test/services/test_script_runner.py -k report test/api/test_workflow_runs.py -k run_report
+cd web && npm test -- src/test/workflow-run-view.test.tsx
+```
+
+Expect the store, the routes (including run-step refusing a step while a gate
+waits and after a rejection), the shim and the panel to pass. Use Node 22, as
+CI does: under Node 23 vitest workers fail to start (`undici`).
+
 ## What usually lies
+
+- Symptom: Approve answers "The approval key was refused" after a reinstall or
+  on a new machine. Cause: the browser holds a key from another CAO home, or
+  `approval.key` was deleted and recreated. Fix: open the link the current
+  `cao-server` printed at startup.
+- Symptom: a failed run has no Run report. Cause: the script never called
+  `emit_output`, or the server stopped while the run was going (an in-flight
+  report is not persisted). Fix: call `emit_output` before exiting non-zero and
+  after each stage.
+
+- Symptom: a run waits at an approval gate and then fails with a timeout.
+  Cause: the wait counts against the script's 8,700 s wall-clock bound. Fix:
+  the gate is still open; Approve & resume on the run page continues it, and the
+  steps before the gate replay their stored answers.
+- Symptom: the gate's Working directory is cao-server's directory, not the
+  project. Cause: the run was started with an empty Working directory, and a
+  per-step `working_directory` does not change what the gate binds. Fix: set the
+  launcher's Working directory to the project root.
 
 - Symptom: old terminal text disappears after input. Cause: the latest rolling
   buffer is not full history. Fix: use the live terminal or on-disk log for

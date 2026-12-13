@@ -4,7 +4,9 @@
 // - RunBar: back to the Workflows home, the run's state, a switcher over the
 //   runs of this workflow, Follow the running step, Cancel or Resume, and a
 //   More menu (Export diagnostics, Compare runs, Delete run). Under it, when
-//   they apply, the approve-and-resume prompt and the failure detail.
+//   they apply, a Python run's human approval gates (HumanGatePanel: the plan
+//   it waits on, with Approve and Reject), the approve-and-resume prompt and
+//   the failure detail.
 // - StepRail: the steps as a vertical stepper, then a Result node once the run
 //   has ended, then the run's facts. The list scrolls on its own.
 // - The console: StepConsole for the selected step (Terminal, Output, Params,
@@ -39,6 +41,7 @@ import { FailureDetail } from './FailureDetail'
 import { RunArtifacts } from './RunArtifacts'
 import { RunComparison } from './RunComparison'
 import { RunResultPanel } from './RunResultPanel'
+import { HumanGatePanel } from './HumanGatePanel'
 import { runFlowSteps, runStepStates, flowStateKey, flowStateView } from './WorkflowFlow'
 import { eventTimeMs, latestStepStarts, stepActivity, stepTerminalId, formatDuration } from './runView'
 import {
@@ -294,6 +297,13 @@ export function RunDetail({ run, allRuns }: RunDetailProps) {
         onCancel={isTerminal ? null : act(() => cancelWorkflowRun(run.run_id))}
         onResume={effectiveState === 'failed' || effectiveState === 'cancelled' ? act(resume) : null}
         onCompare={() => setSlide('compare')}
+      />
+
+      <HumanGatePanel
+        runId={run.run_id}
+        tier={run.tier}
+        runEnded={isTerminal}
+        onResume={effectiveState === 'failed' || effectiveState === 'cancelled' ? resume : null}
       />
 
       {(resumePlanId || run.state === 'failed') && (

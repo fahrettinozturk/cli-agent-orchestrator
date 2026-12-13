@@ -59,6 +59,8 @@ WS_TERMINAL_NOT_FOUND = 4004  # after accept, from the stubbed lookup: every gat
 # a visible diff here, not a silent change. ``/workflows/plans/approve`` is
 # deliberately narrower than its sibling workflow routes (see the comment on the
 # endpoint): an agent holding a write token must not be able to approve its own plan.
+# The human approval gate's decision route is admin-only for the same reason: an
+# agent must not approve the plan a workflow is waiting on.
 ADMIN_ONLY = {
     ("DELETE", "/sessions/{session_name}"),
     ("DELETE", "/terminals/{terminal_id}"),
@@ -67,6 +69,7 @@ ADMIN_ONLY = {
     ("DELETE", "/memory"),
     ("DELETE", "/memory/{key}"),
     ("POST", "/workflows/plans/approve"),
+    ("POST", "/workflows/runs/{run_id}/gates/{gate_id}:decide"),
 }
 
 # Mutating verbs that admit ``cao:read``: POST-with-body *reads*. The validate /

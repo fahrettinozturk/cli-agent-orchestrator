@@ -2,10 +2,11 @@
 // the `cao workflow result` equivalent).
 //
 // Fetched only once the run is terminal: before that the result is still moving
-// and the step table already shows live state. The journal-built result has no
-// run-level output, so what a run emitted is read from its steps' outputs; any
-// string field that names a report (a `report*` key, or a value ending in .md) is
-// lifted out and shown first, because that is the deliverable a user looks for.
+// and the step table already shows live state. A script run's final report (its
+// last `emit_output`) is shown in full as the run report, marked partial when the
+// run did not complete. Report file paths are also read from the run report and
+// the steps' outputs; any string field that names a report (a `report*` key, or a
+// value ending in .md) is lifted out and shown first.
 //
 // It also shows the last answer from the run's inspection: the last step in run
 // order that has one, with the same rules as the step panel's Output tab
@@ -28,6 +29,7 @@ export function findReportPaths(result: WorkflowRunResult): string[] {
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) visit(v, k)
     }
   }
+  visit(result.output, '')
   for (const step of result.steps ?? []) visit(step.output, '')
   return found
 }
@@ -81,6 +83,24 @@ export function RunResultPanel({ runId, terminal, state, lastStep }: RunResultPa
               <FileText size={13} aria-hidden="true" /> Report: <code className="break-all font-mono">{path}</code>
             </p>
           ))}
+          {result.output !== undefined && result.output !== null && (
+            <div data-testid="run-report">
+              <p className="text-gray-400">
+                Run report
+                {result.output_partial ? (
+                  <span className="ml-1.5 rounded bg-amber-900/40 px-1.5 py-0.5 text-amber-300">
+                    partial: the run did not complete
+                  </span>
+                ) : null}
+              </p>
+              <pre
+                aria-label="Run report"
+                className="mt-1 max-h-[32rem] overflow-auto whitespace-pre-wrap break-words rounded bg-gray-950 p-2 font-mono text-[11px] text-gray-200"
+              >
+                {typeof result.output === 'string' ? result.output : JSON.stringify(result.output, null, 2)}
+              </pre>
+            </div>
+          )}
           {(result.warnings ?? []).map(w => <p key={w} className="text-amber-300">{w}</p>)}
           {outputs.length > 0 && (
             <div>

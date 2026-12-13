@@ -313,6 +313,15 @@ def extract_scopes_from_token(token: str) -> List[str]:
     if not is_auth_enabled():
         return list(FULL_SCOPE_SET)
 
+    # A script run's own token (``security/workflow_tokens.py``): read + write,
+    # never admin. Checked before both modes because it is neither the local
+    # token nor a JWT.
+    from cli_agent_orchestrator.security import workflow_tokens
+
+    workflow_scopes = workflow_tokens.scopes_for(token)
+    if workflow_scopes is not None:
+        return workflow_scopes
+
     if is_local_token_mode():
         return _scopes_for_local_token(token)
 

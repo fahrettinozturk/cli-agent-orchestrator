@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { captureTokenFromFragment, getToken, setToken, withAuth, tokenQuery } from '../auth'
+import { captureApprovalKeyFromFragment, captureTokenFromFragment, getApprovalKey, getToken, setToken, withAuth, tokenQuery } from '../auth'
 import { api, terminalSocketUrl, eventStreamUrl } from '../api'
 
 describe('auth token for an auth-enabled server (#807)', () => {
@@ -136,5 +136,31 @@ describe('token storage failures are reported, not hidden (#838 review)', () => 
     history.replaceState(null, '', '/#token=abc')
     expect(captureTokenFromFragment()).toBe(false)
     expect(location.hash).toBe('#token=abc')
+  })
+})
+
+describe('the human approval key', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    sessionStorage.clear()
+    history.replaceState(null, '', '/')
+  })
+  afterEach(() => localStorage.clear())
+
+  it('captures #approval= into localStorage, strips it, and keeps it apart from the bearer token', () => {
+    history.replaceState(null, '', '/?keep=1#approval=k3y&token=bearer')
+    expect(captureApprovalKeyFromFragment()).toBe(true)
+    expect(getApprovalKey()).toBe('k3y')
+    expect(location.href).not.toContain('k3y')
+    expect(location.hash).toBe('#token=bearer')
+    // The approval key is never the bearer token, and never sent as one.
+    expect(getToken()).toBeNull()
+    expect(withAuth(undefined)).toBeUndefined()
+  })
+
+  it('leaves a URL without a key alone', () => {
+    history.replaceState(null, '', '/#view=agents')
+    expect(captureApprovalKeyFromFragment()).toBe(false)
+    expect(location.hash).toBe('#view=agents')
   })
 })

@@ -96,6 +96,8 @@ _REQUIRED_RUN_COLUMNS = frozenset(
         "manifest_json",
         "error",
         "kind",
+        # The script run's final ``CAO_WORKFLOW_OUTPUT:`` document (its report).
+        "output_json",
     }
 )
 _REQUIRED_STEP_COLUMNS = frozenset(
@@ -148,6 +150,10 @@ class RunRow:
     # delegation ceiling rather than to whoever resumes it (utils/delegation.py).
     # NULL for operator-started runs and for rows written before the column.
     caller_id: Optional[str] = None
+    # The script run's last ``CAO_WORKFLOW_OUTPUT:`` document, redacted and bounded.
+    # Persisted on every terminal arm (completed, failed, timed out, cancelled) so a
+    # report a script printed before failing survives. NULL when none was printed.
+    output_json: Optional[str] = None
 
 
 @dataclass
@@ -644,6 +650,20 @@ def update_run_state(
         )
 
 
+def update_run_output(run_id: str, output_json: Optional[str]) -> None:
+    """UPDATE ``workflow_run.output_json``: the run's final report document.
+
+    Unconditional, like ``update_run_state``. The caller passes an already
+    sanitised document (or ``None`` to clear a stale report when a resumed run
+    prints none).
+    """
+    with closing_transaction(_connect()) as conn:
+        conn.execute(
+            "UPDATE workflow_run SET output_json = ? WHERE run_id = ?",
+            (output_json, run_id),
+        )
+
+
 def restore_generation_if_cancelled(run_id: str, previous: str, bumped: str) -> bool:
     """Undo an unspawned journal-only resume bump after a concurrent cancel."""
     with closing_transaction(_connect()) as conn:
@@ -955,7 +975,7 @@ def get_run(run_id: str) -> Optional[RunRow]:
         row = conn.execute(
             "SELECT run_id, workflow_name, spec_snapshot, inputs_json, state, "
             "current_step_id, started_at, finished_at, tier, generation, manifest_json, error, "
-            "kind, caller_id FROM workflow_run WHERE run_id = ?",
+            "kind, caller_id, output_json FROM workflow_run WHERE run_id = ?",
             (run_id,),
         ).fetchone()
     if row is None:
@@ -977,6 +997,7 @@ def get_run(run_id: str) -> Optional[RunRow]:
         error=row[11],
         kind=row[12],
         caller_id=row[13],
+        output_json=row[14],
     )
 
 

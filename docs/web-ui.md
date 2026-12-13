@@ -235,6 +235,33 @@ short run id, when the run started, how long it ran and how far it got, such as
 "2 of 3" for a run on its second of three steps. Select a run to open its run
 page. A run you start from the run form opens its run page too.
 
+Working directory is the Python workflow's project root, sent as the run's
+`working_directory`. It must be an absolute path. Left empty, the run uses
+cao-server's own working directory, as before. The server checks that the
+directory exists and is not a blocked system directory. When it refuses one, the
+form shows why under the field and nothing runs. It never runs in another
+directory instead. The directory is part of what a plan approval covers, so
+changing it clears a pending Approve & run. The form keeps the directory, like
+its inputs and run id, when you reload the page. A YAML workflow has no Working
+directory field, because YAML runs do not use one.
+
+A Python run can pause at a human approval gate (`await_approval` in its
+script), for example after its architect writes a plan. The run page then shows
+the gate under the run bar: what to approve, the run's working directory and its
+plan id, with Approve and Reject. Reject asks once more, then stops the run;
+no further step of it starts. If the content changed while you were reading,
+the decision is refused and the new version is shown. A run that stopped while
+it waited offers Approve & resume. Decided gates stay listed as one line.
+Approving needs the human approval key: open the link `cao-server` prints when
+it starts (`http://127.0.0.1:9889/#approval=…`) once in your browser, or paste
+the key into the field the gate shows instead of its buttons. A refused key is
+forgotten and the field comes back.
+
+A finished run's Result panel shows the script's final report (its last
+`emit_output`) in full as the Run report, whether the run completed, failed,
+was rejected or was cancelled. A report from a run that did not complete is
+marked partial.
+
 The run page fills the window below the tab row. The Workflows button at its top
 left goes back to the home view. Next to it are the workflow's name and the run's
 state. While the run runs, the state's icon spins and shows how long the run has

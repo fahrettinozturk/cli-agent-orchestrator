@@ -2451,6 +2451,12 @@ def _migrate_workflow_run() -> None:
                 # for operator-started runs and every pre-existing row.
                 conn.execute("ALTER TABLE workflow_run ADD COLUMN caller_id TEXT DEFAULT NULL")
                 logger.info("Migration: added caller_id column to workflow_run")
+            if "output_json" not in columns:
+                # The script run's last ``CAO_WORKFLOW_OUTPUT:`` document (its final
+                # report), redacted and bounded. NULL when the script printed none and
+                # for every pre-existing row.
+                conn.execute("ALTER TABLE workflow_run ADD COLUMN output_json TEXT DEFAULT NULL")
+                logger.info("Migration: added output_json column to workflow_run")
     except Exception as e:  # noqa: BLE001 — derived/recoverable; logged at debug (B4-RD-4)
         logger.debug(f"workflow_run migration skipped: {e}")
 

@@ -499,16 +499,84 @@ async def test_crash_nonzero_exit_failed_kind_error(monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.asyncio
-async def test_crash_skips_sentinel_scan_br9a(monkeypatch: pytest.MonkeyPatch):
-    """BR-9a: a sentinel printed then nonzero exit yields output=null (scan skipped)."""
+async def test_crash_keeps_the_report_printed_before_a_nonzero_exit(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A report printed before a nonzero exit survives (it replaces BR-9a's skip).
+
+    A script that reports a rejected, blocked or retry-exhausted outcome exits
+    nonzero; its report is the thing the human needs. The run stays FAILED, so a
+    reader never takes it for a completed run's output.
+    """
     monkeypatch.setattr(script_runner, "_reconcile_orphans", _noop_sweep)
     proc = _FakeProcess(
-        exit_rc=2, stdout=b'CAO_WORKFLOW_OUTPUT:{"leaked": true}\n', stderr=b"then crash"
+        exit_rc=1,
+        stdout=b'CAO_WORKFLOW_OUTPUT:{"status": "REJECTED", "reason": "no"}\n',
+        stderr=b"then exit 1",
     )
     _install_fake_spawn(monkeypatch, proc)
     result = await run_script_workflow(_FakeScriptSpec(), {}, "run-crash-sentinel")
     assert result.state == RunState.FAILED
-    assert result.output is None  # sentinel NOT surfaced on a failed run
+    assert result.output == {"status": "REJECTED", "reason": "no"}
+    row = workflow_journal.get_run("run-crash-sentinel")
+    assert row.state == RunState.FAILED.value
+    assert json.loads(row.output_json) == {"status": "REJECTED", "reason": "no"}
+
+
+@pytest.mark.asyncio
+async def test_completed_run_persists_its_report(monkeypatch: pytest.MonkeyPatch):
+    proc = _FakeProcess(exit_rc=0, stdout=b'progress\nCAO_WORKFLOW_OUTPUT:{"status": "APPROVED"}\n')
+    _install_fake_spawn(monkeypatch, proc)
+    result = await run_script_workflow(_FakeScriptSpec(), {}, "run-report-ok")
+    assert result.state == RunState.COMPLETED
+    assert json.loads(workflow_journal.get_run("run-report-ok").output_json) == {
+        "status": "APPROVED"
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_run_without_a_report_persists_none(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(script_runner, "_reconcile_orphans", _noop_sweep)
+    _install_fake_spawn(monkeypatch, _FakeProcess(exit_rc=1, stdout=b"no sentinel\n"))
+    await run_script_workflow(_FakeScriptSpec(), {}, "run-no-report")
+    assert workflow_journal.get_run("run-no-report").output_json is None
+
+
+@pytest.mark.asyncio
+async def test_persisted_report_is_redacted_and_allows_more_than_a_step_result(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The run report is redacted per leaf and bounded by the stdout tail cap,
+    not by the 32 KiB step-result cap, so a full development report fits."""
+    aws_key = "AKIAIOSFODNN7EXAMPLE"
+    report = {"status": "FAILED", "key": aws_key, "log": "x" * 100_000}
+    line = b"CAO_WORKFLOW_OUTPUT:" + json.dumps(report).encode() + b"\n"
+    monkeypatch.setattr(script_runner, "_reconcile_orphans", _noop_sweep)
+    _install_fake_spawn(monkeypatch, _FakeProcess(exit_rc=1, stdout=line))
+    await run_script_workflow(_FakeScriptSpec(), {}, "run-big-report")
+    stored = json.loads(workflow_journal.get_run("run-big-report").output_json)
+    assert stored["log"] == "x" * 100_000
+    assert stored["key"] == "[REDACTED:aws_access_key]"
+
+
+@pytest.mark.asyncio
+async def test_timeout_keeps_the_partial_report(monkeypatch: pytest.MonkeyPatch):
+    """An interrupted (timed-out) run keeps the last report it printed."""
+    monkeypatch.setattr(script_runner, "_reconcile_orphans", _noop_sweep)
+    monkeypatch.setattr(script_runner, "WORKFLOW_SCRIPT_TIMEOUT", 0.1)
+    monkeypatch.setattr(script_runner, "WORKFLOW_SCRIPT_TERM_GRACE", 0.05)
+    proc = _HeldPipesProcess(
+        stdout=b'CAO_WORKFLOW_OUTPUT:{"status": "IN_PROGRESS", "stage": "plan"}\n',
+        wait_holds_for_pipes=False,
+        exit_after=None,
+    )
+    _install_fake_spawn(monkeypatch, proc)
+    result = await run_script_workflow(_FakeScriptSpec(), {}, "run-partial")
+    assert result.kind == "timeout"
+    assert result.output == {"status": "IN_PROGRESS", "stage": "plan"}
+    row = workflow_journal.get_run("run-partial")
+    assert row.state == RunState.FAILED.value
+    assert json.loads(row.output_json)["stage"] == "plan"
 
 
 @pytest.mark.asyncio

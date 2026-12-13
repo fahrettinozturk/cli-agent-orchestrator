@@ -18,7 +18,7 @@ The five algorithms + two helpers (business-logic-model A1-A7):
   idempotent, never raises into the caller.
 - A4 ``_terminate`` — shared SIGTERM -> grace -> SIGKILL escalation.
 - A5 ``_reconcile_orphans`` — best-effort teardown of in-flight terminals.
-- A6 ``_scan_sentinel`` — last-match ``CAO_WORKFLOW_OUTPUT:`` scan (exit 0 only).
+- A6 ``_scan_sentinel`` — last-match ``CAO_WORKFLOW_OUTPUT:`` scan (every arm).
 - A7 ``_pump`` / ``_RingBuffer`` — bounded, concurrent pipe drain (no deadlock).
 
 U4 raises typed admission errors (``ScriptLintError``, ``ResumeNotAllowedError``,
@@ -45,6 +45,7 @@ from cli_agent_orchestrator.clients.database import get_terminal_metadata
 from cli_agent_orchestrator.constants import (
     API_BASE_URL,
     WORKFLOW_JOURNAL_RESULT_MAX_BYTES,
+    WORKFLOW_RUN_OUTPUT_MAX_BYTES,
     WORKFLOW_SCRIPT_LOG_CAP,
     WORKFLOW_SCRIPT_SCRATCH_DIR,
     WORKFLOW_SCRIPT_TERM_GRACE,
@@ -302,7 +303,9 @@ def _scan_sentinel(stdout_text: str) -> Tuple[Optional[Any], List[str]]:
     [])`` (absent -> null, ADR-4). A last line whose payload is not valid JSON
     keeps the run COMPLETED (exit 0 already succeeded — the author's encoding bug
     is not a run failure) but records ``output=None`` + a warnings note so the bug
-    stays visible (BR-9). Only ever reached on exit 0 (BR-9a).
+    stays visible (BR-9). Reached on every arm that ran the script (exit 0,
+    non-zero, timeout, cancel); the run state tells a reader whether the document
+    is a completed run's output or a partial report.
     """
     matches = [line for line in stdout_text.splitlines() if line.startswith(_SENTINEL_PREFIX)]
     if not matches:
@@ -353,6 +356,12 @@ def build_env(
     defaults to ``{}`` so the two-arg legacy call site (no inputs) still yields
     ``"{}"``. NO cap check here — the 32KiB cap is enforced at the run route
     BEFORE any journal write (ADR-5), not on this delivery seam.
+
+    With bearer auth enabled, a seventh key, ``CAO_WORKFLOW_TOKEN``, carries a
+    fresh per-run token granting ``cao:read`` + ``cao:write`` (never admin), so
+    the shim can authenticate without the operator's local token. Each call
+    mints a new one and revokes the run's previous token; :func:`_finalize`
+    revokes it when the run settles. Auth off: the env is the 6 keys above.
     """
     inputs = inputs or {}
     env = {
@@ -365,6 +374,12 @@ def build_env(
     }
     if resume:
         env["CAO_WORKFLOW_RESUME"] = "1"
+    from cli_agent_orchestrator.security.auth import is_auth_enabled
+
+    if is_auth_enabled():
+        from cli_agent_orchestrator.security import workflow_tokens
+
+        env[workflow_tokens.WORKFLOW_TOKEN_ENV] = workflow_tokens.issue(run_id)
     return env
 
 
@@ -915,7 +930,9 @@ def _output_placeholder(reason: str, byte_length: int) -> str:
     )
 
 
-def _sanitise_output_json(output_json: Optional[str]) -> Optional[str]:
+def _sanitise_output_json(
+    output_json: Optional[str], max_bytes: int = WORKFLOW_JOURNAL_RESULT_MAX_BYTES
+) -> Optional[str]:
     """Parse, redact each leaf string, re-serialise. TOTAL — never raises (SR-4/SR-5).
 
     NEVER A TEXT-LEVEL REDACTION. A ``redact_secrets`` run over the serialised
@@ -941,7 +958,7 @@ def _sanitise_output_json(output_json: Optional[str]) -> Optional[str]:
         # limit) must still settle the step, so it degrades to the same placeholder.
         return _output_placeholder("unserialisable", raw_bytes)
     encoded_length = len(serialised.encode("utf-8"))
-    if encoded_length > WORKFLOW_JOURNAL_RESULT_MAX_BYTES:
+    if encoded_length > max_bytes:
         return _output_placeholder("oversize", encoded_length)
     return serialised
 
@@ -1213,6 +1230,31 @@ def _journal_run_state(record: ScriptRunRecord, error: Optional[str], kind: Opti
         )
 
 
+def _journal_run_output(record: ScriptRunRecord, output: Optional[Any]) -> None:
+    """Best-effort write of the run's final report (its last sentinel document).
+
+    Written on EVERY terminal arm, before the state, so a reader that sees the
+    terminal state also sees the report. ``None`` clears a report left by an
+    earlier attempt of a resumed run, so a stale report never outlives its run.
+    Redacted and bounded by :func:`_sanitise_output_json`. Never raises.
+    """
+    try:
+        document = None
+        if output is not None:
+            try:
+                raw = json.dumps(output)
+            except (TypeError, ValueError):
+                raw = None
+            document = (
+                _sanitise_output_json(raw, WORKFLOW_RUN_OUTPUT_MAX_BYTES)
+                if raw is not None
+                else _output_placeholder("unserialisable", 0)
+            )
+        workflow_journal.update_run_output(record.run_id, document)
+    except Exception as e:  # noqa: BLE001 — best-effort like the state write-through
+        logger.warning("journal: script run '%s' output write failed: %s", record.run_id, e)
+
+
 def _build_steps(record: ScriptRunRecord) -> List[StepResult]:
     """Aggregate the record's per-step states into the result's step list."""
     steps: List[StepResult] = []
@@ -1250,6 +1292,11 @@ async def _finalize(
     record.state = state
     record.current_step_id = None
     record.finished_at = _now()
+    # The run is over: its token (if auth issued one) stops working now.
+    from cli_agent_orchestrator.security import workflow_tokens
+
+    workflow_tokens.revoke(record.run_id)
+    await asyncio.to_thread(_journal_run_output, record, output)
     await asyncio.to_thread(_journal_run_state, record, _sanitise_error(error), kind)
     # ``WorkflowRunResult`` has no top-level ``error`` field (per-step only), so a
     # run-level error (stderr tail on crash/timeout) is surfaced in ``warnings`` —
@@ -1361,12 +1408,17 @@ async def _drive_process(
         record.generation = _bump(record.generation)
         await _persist_generation_best_effort(record)
         stderr_tail = stderr_ring.text()
+        # The report printed so far is kept as a partial result; a reader sees it
+        # with the run's non-completed state.
+        partial, partial_warnings = _scan_sentinel(stdout_ring.text())
         return await _finalize(
             record,
             state=RunState.FAILED,
             kind="timeout",
+            output=partial,
             error=(stderr_tail + "\n[wall-clock timeout]").strip(),
-            warnings=[f"run exceeded the {WORKFLOW_SCRIPT_TIMEOUT}s wall-clock bound"],
+            warnings=[f"run exceeded the {WORKFLOW_SCRIPT_TIMEOUT}s wall-clock bound"]
+            + partial_warnings,
         )
 
     # Flush both tails. The script has exited, but a process it started in the
@@ -1390,7 +1442,14 @@ async def _drive_process(
         # CANCELLED (A3) — the drive must not overwrite that with FAILED/COMPLETED
         # just because the process happened to exit after the cancel fired.
         await _reconcile_orphans(record.run_id)
-        return await _finalize(record, state=RunState.CANCELLED, kind="cancelled")
+        partial, partial_warnings = _scan_sentinel(stdout_ring.text())
+        return await _finalize(
+            record,
+            state=RunState.CANCELLED,
+            kind="cancelled",
+            output=partial,
+            warnings=partial_warnings + drain_warnings,
+        )
 
     rc = process.returncode
     if rc == 0:
@@ -1402,13 +1461,18 @@ async def _drive_process(
             output=output,
             warnings=warnings + drain_warnings,
         )
-    # Nonzero / signal death -> sweep -> FAILED,kind=error (sentinel SKIPPED, BR-9a).
+    # Nonzero / signal death -> sweep -> FAILED,kind=error. The sentinel is still
+    # scanned: a script that reports a rejected or failed outcome and then exits
+    # non-zero keeps its report (it is read back with the FAILED state, so it is
+    # never mistaken for a completed run's output).
     await _reconcile_orphans(record.run_id)
+    output, warnings = _scan_sentinel(stdout_ring.text())
     return await _finalize(
         record,
         state=RunState.FAILED,
         kind="error",
-        warnings=drain_warnings,
+        output=output,
+        warnings=warnings + drain_warnings,
         error=stderr_ring.text().strip(),
     )
 
@@ -1932,6 +1996,9 @@ async def resume_script_run(
         # No await from the final admission check through registration until the child is forked.
         try:
             workflow_journal.update_run_state(run_id, RunState.RUNNING.value, None)
+            # The previous attempt's report is not this attempt's: clear it so a
+            # crash mid-resume never leaves the old report beside the new state.
+            workflow_journal.update_run_output(run_id, None)
         except (
             Exception
         ) as e:  # noqa: BLE001 — journal reopen write is best-effort; live floor serves (INV-4)

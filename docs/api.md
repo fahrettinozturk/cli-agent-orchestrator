@@ -610,8 +610,10 @@ The spec-route scope checks apply when authentication is enabled.
   request.
 - `GET /workflows/runs/{run_id}/result` returns the complete retained result. It is
   assembled from the journal, so it answers for a **detached, in-flight, or post-restart**
-  run — not only a finished one. No run-level `output` field is returned (run-level output
-  is not journaled); per-step outputs are on `steps[].output`.
+  run — not only a finished one. When a script run printed a `CAO_WORKFLOW_OUTPUT:` report,
+  the body carries it as `output`, with `output_partial: false` for a completed run and
+  `true` for a failed, timed-out, cancelled or still-running one. Without a report the
+  keys are absent. Per-step outputs are on `steps[].output`.
 - `GET /workflows/runs/{run_id}/artifacts` lists the run's string inputs that name a report
   file the web UI can show: `{run_id, artifacts: [{input, path, available, size}]}`.
   `GET /workflows/runs/{run_id}/artifacts/{input_name}` returns that file as
