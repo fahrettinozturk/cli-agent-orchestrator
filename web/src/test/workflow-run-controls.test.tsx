@@ -2,7 +2,7 @@
 // resume/result/artifact client methods, the store's approval outcomes, and the
 // launcher, plan-approval form, result panel and report viewer components.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, fireEvent, waitFor, within, cleanup } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, within, cleanup, act } from '@testing-library/react'
 import { api, WorkflowRunResult } from '../api'
 import { useStore } from '../store'
 import { PlanApprovalForm } from '../components/workflow/PlanApprovalForm'
@@ -10,6 +10,7 @@ import { RunResultPanel, findReportPaths } from '../components/workflow/RunResul
 import { RunArtifacts } from '../components/workflow/RunArtifacts'
 import {
   WorkflowLauncher, LAUNCHER_DRAFT_KEY, loadLauncherDraft, rowsFromDeclaredInputs, coerceInput,
+  draftKey, workingDirectoryError,
 } from '../components/workflow/WorkflowLauncher'
 
 function ok(data: unknown) {
@@ -109,6 +110,28 @@ describe('store approval outcomes', () => {
   it('startWorkflowRun returns null (not a plan) on other refusals', async () => {
     mockFetch.mockResolvedValueOnce(fail(503, { kind: 'plan_identity_unavailable', plan_id: null, message: 'freeze failed' }))
     expect(await useStore.getState().startWorkflowRun('wf', {})).toBeNull()
+  })
+
+  it('startWorkflowRun sends working_directory only when given', async () => {
+    mockFetch.mockResolvedValue(ok({ run_id: 'run-1', state: 'running' }))
+    vi.spyOn(useStore.getState(), 'fetchWorkflowRuns').mockResolvedValue(null)
+    const select = useStore.getState().selectWorkflowRun
+    useStore.setState({ selectWorkflowRun: async () => {} })
+    try {
+      await useStore.getState().startWorkflowRun('wf', {}, undefined, '/srv/project')
+      await useStore.getState().startWorkflowRun('wf', {})
+    } finally {
+      useStore.setState({ selectWorkflowRun: select })
+    }
+    const submits = mockFetch.mock.calls.filter(c => c[0] === '/workflows/runs:submit').map(c => JSON.parse(c[1].body))
+    expect(submits[0].working_directory).toBe('/srv/project')
+    expect(submits[1]).not.toHaveProperty('working_directory')
+  })
+
+  it('startWorkflowRun hands back a refused working directory instead of a notice', async () => {
+    mockFetch.mockResolvedValueOnce(fail(422, 'working_directory must not be a blocked system directory'))
+    expect(await useStore.getState().startWorkflowRun('wf', {}, undefined, '/etc'))
+      .toEqual({ workingDirectoryError: 'working_directory must not be a blocked system directory' })
   })
 
   it('resumeWorkflowRun also hands back the plan id on approval_required', async () => {
@@ -286,7 +309,204 @@ describe('WorkflowLauncher', () => {
     localStorage.setItem(LAUNCHER_DRAFT_KEY, JSON.stringify({ selected: 1 }))
     expect(loadLauncherDraft()).toBeNull()
     localStorage.setItem(LAUNCHER_DRAFT_KEY, JSON.stringify({ selected: 'a', runId: '', inputs: [{ key: 'k', value: 'v' }, 7], pendingApproval: { planId: 3 } }))
-    expect(loadLauncherDraft()).toEqual({ selected: 'a', runId: '', inputs: [{ key: 'k', value: 'v' }], pendingApproval: null })
+    expect(loadLauncherDraft()).toEqual({ selected: 'a', runId: '', inputs: [{ key: 'k', value: 'v' }], workingDirectory: '', pendingApproval: null })
+    localStorage.setItem(LAUNCHER_DRAFT_KEY, JSON.stringify({ selected: 'a', runId: '', inputs: [], workingDirectory: 42, pendingApproval: null }))
+    expect(loadLauncherDraft()?.workingDirectory).toBe('')
+  })
+})
+
+describe('WorkflowLauncher working directory', () => {
+  const YAML_DEF = { ...DEF, name: 'nightly-check', source_path: '/wf/nightly-check.yaml', mode: 'sequential' }
+  const inputs = [{ key: 'topic', value: 't' }]
+  let selectWorkflowRun: ReturnType<typeof useStore.getState>['selectWorkflowRun']
+  beforeEach(() => {
+    localStorage.clear()
+    selectWorkflowRun = useStore.getState().selectWorkflowRun
+    // Starting a run would open its page; the launcher stays put for the assertions.
+    useStore.setState({ selectWorkflowRun: async () => {} })
+    vi.spyOn(api, 'listWorkflowRuns').mockResolvedValue([])
+  })
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); useStore.setState({ selectWorkflowRun }) })
+
+  const openOn = async (defs = [DEF]) => {
+    vi.spyOn(api, 'listWorkflows').mockResolvedValue(defs)
+    vi.spyOn(api, 'getWorkflowSpec').mockResolvedValue({ name: defs[0].name, inputs: {} })
+    render(<WorkflowLauncher />)
+    fireEvent.click(screen.getByRole('button', { name: /Run a workflow/ }))
+    await screen.findByRole('combobox')
+    await waitFor(() => expect(within(screen.getByRole('combobox')).getAllByRole('option')).toHaveLength(defs.length))
+  }
+
+  it('checks the shape of a directory like the server does', () => {
+    expect(workingDirectoryError('')).toBeUndefined()
+    expect(workingDirectoryError('/srv/project')).toBeUndefined()
+    expect(workingDirectoryError('relative/dir')).toMatch(/absolute/)
+    expect(workingDirectoryError('~/project')).toMatch(/~/)
+    expect(workingDirectoryError('/a\0b')).toMatch(/NUL/)
+  })
+
+  it('keeps the old approval identity when no directory is set, and a new one when it is', () => {
+    expect(draftKey('wf', inputs, 'r')).toBe(JSON.stringify(['wf', inputs, 'r']))
+    expect(draftKey('wf', inputs, 'r', '')).toBe(JSON.stringify(['wf', inputs, 'r']))
+    expect(draftKey('wf', inputs, 'r', '/srv/a')).not.toBe(draftKey('wf', inputs, 'r', '/srv/b'))
+  })
+
+  it('sends working_directory for a Python workflow', async () => {
+    const submit = vi.spyOn(api, 'submitWorkflowRun').mockResolvedValue({ run_id: 'r1', state: 'running' })
+    await openOn()
+    fireEvent.change(screen.getByLabelText('Working directory'), { target: { value: ' /srv/project ' } })
+    fireEvent.click(screen.getByRole('button', { name: /Run workflow/ }))
+    await waitFor(() => expect(submit).toHaveBeenCalled())
+    expect(submit.mock.calls[0][0]).toMatchObject({ name_or_path: 'review_flow', working_directory: '/srv/project' })
+  })
+
+  it('omits working_directory when left empty (unchanged request)', async () => {
+    const submit = vi.spyOn(api, 'submitWorkflowRun').mockResolvedValue({ run_id: 'r1', state: 'running' })
+    await openOn()
+    fireEvent.click(screen.getByRole('button', { name: /Run workflow/ }))
+    await waitFor(() => expect(submit).toHaveBeenCalled())
+    expect(submit.mock.calls[0][0]).not.toHaveProperty('working_directory')
+  })
+
+  it('offers no working directory for a YAML workflow and never sends one', async () => {
+    localStorage.setItem(LAUNCHER_DRAFT_KEY, JSON.stringify({ selected: 'nightly-check', runId: '', inputs: [], workingDirectory: '/srv/project', pendingApproval: null }))
+    const submit = vi.spyOn(api, 'submitWorkflowRun').mockResolvedValue({ run_id: 'r1', state: 'running' })
+    vi.spyOn(api, 'listWorkflows').mockResolvedValue([YAML_DEF])
+    vi.spyOn(api, 'getWorkflowSpec').mockResolvedValue({ name: 'nightly-check', inputs: {} })
+    render(<WorkflowLauncher />)
+    fireEvent.click(screen.getByRole('button', { name: /Run a workflow/ }))
+    await waitFor(() => expect(screen.queryByLabelText('Working directory')).toBeNull())
+    fireEvent.click(screen.getByRole('button', { name: /Run workflow/ }))
+    await waitFor(() => expect(submit).toHaveBeenCalled())
+    expect(submit.mock.calls[0][0]).not.toHaveProperty('working_directory')
+  })
+
+  it('blocks a relative directory inline without submitting', async () => {
+    const submit = vi.spyOn(api, 'submitWorkflowRun')
+    await openOn()
+    fireEvent.change(screen.getByLabelText('Working directory'), { target: { value: 'projects/app' } })
+    expect(screen.getByRole('alert').textContent).toContain('Working directory: Must be an absolute path')
+    const runButton = screen.getByRole('button', { name: /Run workflow/ }) as HTMLButtonElement
+    expect(runButton.disabled).toBe(true)
+    fireEvent.click(runButton)
+    expect(submit).not.toHaveBeenCalled()
+  })
+
+  it('shows the server refusing the directory beside the field, and clears it on edit', async () => {
+    const mockFetch = vi.fn()
+    vi.stubGlobal('fetch', mockFetch)
+    await openOn()
+    const notice = vi.spyOn(useStore.getState(), 'showWorkflowNotice')
+    mockFetch.mockResolvedValueOnce(fail(422, 'working_directory must name an existing directory'))
+    fireEvent.change(screen.getByLabelText('Working directory'), { target: { value: '/no/such/dir' } })
+    fireEvent.click(screen.getByRole('button', { name: /Run workflow/ }))
+    expect((await screen.findByRole('alert')).textContent).toContain('working_directory must name an existing directory')
+    expect(JSON.parse(mockFetch.mock.calls[0][1].body).working_directory).toBe('/no/such/dir')
+    expect(notice).not.toHaveBeenCalled()
+    fireEvent.change(screen.getByLabelText('Working directory'), { target: { value: '/no/such/dir2' } })
+    expect(screen.queryByRole('alert')).toBeNull()
+    vi.unstubAllGlobals()
+  })
+
+  it('restores the directory after a reload', async () => {
+    vi.spyOn(api, 'submitWorkflowRun').mockResolvedValue({ run_id: 'r1', state: 'running' })
+    await openOn()
+    fireEvent.change(screen.getByLabelText('Working directory'), { target: { value: '/srv/project' } })
+    await waitFor(() => expect(loadLauncherDraft()?.workingDirectory).toBe('/srv/project'))
+    cleanup()
+    await openOn()
+    expect((screen.getByLabelText('Working directory') as HTMLInputElement).value).toBe('/srv/project')
+  })
+
+  it('binds a pending approval to the directory: restored as is, cleared when it changes', async () => {
+    const forDraft = draftKey('review_flow', inputs, 'run-1', '/srv/a')
+    localStorage.setItem(LAUNCHER_DRAFT_KEY, JSON.stringify({ selected: 'review_flow', runId: 'run-1', inputs, workingDirectory: '/srv/a', pendingApproval: { planId: 'plan-v2:abc', forDraft } }))
+    vi.spyOn(api, 'listWorkflows').mockResolvedValue([DEF])
+    render(<WorkflowLauncher />)
+    expect(await screen.findByText('plan-v2:abc')).toBeTruthy()
+    expect(screen.getByText(/in this working directory/)).toBeTruthy()
+    fireEvent.change(screen.getByLabelText('Working directory'), { target: { value: '/srv/b' } })
+    await waitFor(() => expect(screen.queryByText('plan-v2:abc')).toBeNull())
+    expect(loadLauncherDraft()?.pendingApproval).toBeNull()
+  })
+
+  it('drops an approval answer that arrives after the directory changed', async () => {
+    let refuse: (e: unknown) => void = () => {}
+    const submit = vi.spyOn(api, 'submitWorkflowRun').mockReturnValue(new Promise((_, reject) => { refuse = reject }))
+    await openOn()
+    fireEvent.change(screen.getByLabelText('Working directory'), { target: { value: '/srv/a' } })
+    fireEvent.click(screen.getByRole('button', { name: /Run workflow/ }))
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1))
+    expect(submit.mock.calls[0][0].working_directory).toBe('/srv/a')
+    // The user moves to another directory before the server answers for /srv/a.
+    fireEvent.change(screen.getByLabelText('Working directory'), { target: { value: '/srv/b' } })
+    await act(async () => {
+      refuse(Object.assign(new Error('needs approval'), {
+        kind: 'approval_required', detail: 'needs approval', detailMeta: { plan_id: 'plan-v2:for-a' },
+      }))
+    })
+    expect(screen.queryByText('plan-v2:for-a')).toBeNull()
+    expect(screen.queryByRole('button', { name: /Approve & run/ })).toBeNull()
+    expect(loadLauncherDraft()).toMatchObject({ workingDirectory: '/srv/b', pendingApproval: null })
+  })
+
+  it('runs nothing when the directory changes while a plan is being approved', async () => {
+    const forDraft = draftKey('review_flow', inputs, 'run-1', '/srv/a')
+    localStorage.setItem(LAUNCHER_DRAFT_KEY, JSON.stringify({ selected: 'review_flow', runId: 'run-1', inputs, workingDirectory: '/srv/a', pendingApproval: { planId: 'plan-v2:abc', forDraft } }))
+    vi.spyOn(api, 'listWorkflows').mockResolvedValue([DEF])
+    let approved: (v: any) => void = () => {}
+    vi.spyOn(api, 'approveWorkflowPlan').mockReturnValue(new Promise(r => { approved = r }))
+    const submit = vi.spyOn(api, 'submitWorkflowRun')
+    render(<WorkflowLauncher />)
+    fireEvent.click(await screen.findByRole('button', { name: /Approve & run/ }))
+    fireEvent.change(screen.getByLabelText('Working directory'), { target: { value: '/srv/b' } })
+    await act(async () => { approved({ plan_id: 'plan-v2:abc', approved: true, changed: true }) })
+    expect(submit).not.toHaveBeenCalled()
+    expect(loadLauncherDraft()?.pendingApproval).toBeNull()
+  })
+
+  it('embedded YAML launcher with a saved directory and slow metadata never shows or sends it', async () => {
+    localStorage.setItem(LAUNCHER_DRAFT_KEY, JSON.stringify({ selected: 'nightly-check', runId: '', inputs: [], workingDirectory: '/srv/project', pendingApproval: null }))
+    let listed: (rows: any) => void = () => {}
+    vi.spyOn(api, 'listWorkflows').mockReturnValue(new Promise(r => { listed = r }))
+    vi.spyOn(api, 'getWorkflowSpec').mockResolvedValue({ name: 'nightly-check', inputs: {} })
+    const submit = vi.spyOn(api, 'submitWorkflowRun').mockResolvedValue({ run_id: 'r1', state: 'running' })
+    render(<WorkflowLauncher embedded name="nightly-check" />)
+    // Metadata not here yet: no field, and the run waits rather than guessing.
+    expect(screen.queryByLabelText('Working directory')).toBeNull()
+    const runButton = () => screen.getByRole('button', { name: /Run workflow/ }) as HTMLButtonElement
+    expect(runButton().disabled).toBe(true)
+    fireEvent.click(runButton())
+    expect(submit).not.toHaveBeenCalled()
+    await act(async () => { listed([YAML_DEF]) })
+    await waitFor(() => expect(runButton().disabled).toBe(false))
+    expect(screen.queryByLabelText('Working directory')).toBeNull()
+    fireEvent.click(runButton())
+    await waitFor(() => expect(submit).toHaveBeenCalled())
+    expect(submit.mock.calls[0][0]).not.toHaveProperty('working_directory')
+  })
+
+  it('an embedded launcher given its definition knows a Python workflow at once', () => {
+    vi.spyOn(api, 'listWorkflows').mockReturnValue(new Promise(() => {}))
+    vi.spyOn(api, 'getWorkflowSpec').mockReturnValue(new Promise(() => {}))
+    const { unmount } = render(<WorkflowLauncher embedded name="review_flow" def={DEF} />)
+    expect(screen.getByLabelText('Working directory')).toBeTruthy()
+    unmount()
+    render(<WorkflowLauncher embedded name="nightly-check" def={YAML_DEF} />)
+    expect(screen.queryByLabelText('Working directory')).toBeNull()
+  })
+
+  it('Approve & run resubmits with the same directory the plan was refused for', async () => {
+    const forDraft = draftKey('review_flow', inputs, 'run-1', '/srv/a')
+    localStorage.setItem(LAUNCHER_DRAFT_KEY, JSON.stringify({ selected: 'review_flow', runId: 'run-1', inputs, workingDirectory: '/srv/a', pendingApproval: { planId: 'plan-v2:abc', forDraft } }))
+    vi.spyOn(api, 'listWorkflows').mockResolvedValue([DEF])
+    const approve = vi.spyOn(api, 'approveWorkflowPlan').mockResolvedValue({ plan_id: 'plan-v2:abc', approved: true, changed: true })
+    const submit = vi.spyOn(api, 'submitWorkflowRun').mockResolvedValue({ run_id: 'run-1', state: 'running' })
+    render(<WorkflowLauncher />)
+    fireEvent.click(await screen.findByRole('button', { name: /Approve & run/ }))
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1))
+    expect(approve).toHaveBeenCalledWith('plan-v2:abc')
+    expect(submit.mock.calls[0][0]).toMatchObject({ run_id: 'run-1', inputs: { topic: 't' }, working_directory: '/srv/a' })
   })
 })
 

@@ -211,7 +211,7 @@ export function WorkflowDetail({ entry, reloadKey, onEdit, onDeleted, onOpenRun,
                   <p className="text-xs text-amber-200">{OLD_FORMAT_MESSAGE}</p>
                 </div>
               ) : (
-                <WorkflowLauncher embedded name={entry.name} reloadKey={reloadKey} />
+                <WorkflowLauncher embedded name={entry.name} def={entry.def} reloadKey={reloadKey} />
               )}
             </div>
             <div className="grid grid-cols-2 content-start gap-2">

@@ -224,8 +224,8 @@ condition is false stays on the lit path, because the run goes on through it to
 its `next`. So does a step whose prompt reads the answer of a skipped step: the
 engine skips it too. Hover a step for its agent, condition, prompt and params,
 or click it to keep that card open. Drag to pan, scroll to zoom, and Fit shows
-it all. Below it are the run form (inputs, an optional run id, Run workflow,
-Validate and View spec), four numbers from its runs (the last run, the number of
+it all. Below it are the run form (inputs, an optional working directory for a
+Python workflow, an optional run id, Run workflow, Validate and View spec), four numbers from its runs (the last run, the number of
 runs, how many completed, and the typical duration), and its last 5 runs. "Show
 all" lists the rest. The page reads the newest 500 runs of all workflows. When
 there are more, the numbers count only those runs: Runs shows a "+", such as

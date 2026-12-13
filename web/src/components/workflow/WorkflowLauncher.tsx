@@ -12,9 +12,20 @@
 // human act the MCP surface deliberately withholds from agents. The approval
 // binds the script AND these inputs, so editing anything clears the prompt.
 //
-// The draft (workflow, inputs, run id) and any pending approval persist in
-// localStorage, so reloading the tab or opening the UI in a new tab still shows
-// the plan id waiting for approval instead of silently dropping it.
+// A Python workflow also takes an optional working directory: the script's
+// project root, which the server validates and fingerprints into the plan, so
+// changing it clears a pending approval too. Left empty, nothing is sent and the
+// server uses its own working directory, as before. A directory the server
+// refuses is shown beside the field; it never runs somewhere else instead. YAML
+// workflows get no such field: the server ignores working_directory for them.
+// The field appears only once the workflow is known to be Python, and an
+// answer that arrives after the form changed is dropped, so an approval or an
+// error never attaches to a directory it was not about.
+//
+// The draft (workflow, inputs, run id, working directory) and any pending
+// approval persist in localStorage, so reloading the tab or opening the UI in a
+// new tab still shows the plan id waiting for approval instead of silently
+// dropping it.
 //
 // A YAML workflow (source_path ends in .yaml or .yml) also offers Edit, which
 // opens the workflow builder, and Delete, which asks for the exact name first.
@@ -100,6 +111,11 @@ export interface WorkflowLauncherProps {
    * picker and no Edit or Delete (the page around it has those).
    */
   embedded?: boolean
+  /**
+   * The stored definition of `name`, when the page around the launcher already
+   * has it, so the launcher knows at once whether it is a Python workflow.
+   */
+  def?: WorkflowDefRow | null
 }
 
 interface PendingApproval {
@@ -113,11 +129,27 @@ interface LauncherDraft {
   selected: string
   runId: string
   inputs: InputRow[]
+  /** Python workflows only; '' means the server's own working directory. */
+  workingDirectory: string
   pendingApproval: PendingApproval | null
 }
 
-const draftKey = (selected: string, inputs: InputRow[], runId: string) =>
-  JSON.stringify([selected, inputs, runId])
+// The identity of what would run, which a pending approval is bound to. With no
+// working directory it is the same key as before the field existed, so a stored
+// approval from then still matches.
+export const draftKey = (selected: string, inputs: InputRow[], runId: string, workingDirectory = '') =>
+  JSON.stringify(workingDirectory ? [selected, inputs, runId, workingDirectory] : [selected, inputs, runId])
+
+// The same shape check the server's request model makes, so an obviously bad
+// value is caught before submitting. Whether the directory exists, and whether
+// it is allowed, is still the server's call.
+export function workingDirectoryError(value: string): string | undefined {
+  if (!value) return undefined
+  if (value.includes('\0')) return 'Must not contain a NUL character'
+  if (value.startsWith('~')) return 'Use a full path; ~ is not expanded'
+  if (!value.startsWith('/')) return 'Must be an absolute path (starting with /)'
+  return undefined
+}
 
 export function loadLauncherDraft(): LauncherDraft | null {
   try {
@@ -128,7 +160,9 @@ export function loadLauncherDraft(): LauncherDraft | null {
     const inputs = d.inputs.filter((r: any) => r && typeof r.key === 'string' && typeof r.value === 'string')
     const p = d.pendingApproval
     const pendingApproval = p && typeof p.planId === 'string' && typeof p.forDraft === 'string' ? p : null
-    return { selected: d.selected, runId: d.runId, inputs, pendingApproval }
+    // Absent in drafts saved before the field existed.
+    const workingDirectory = typeof d.workingDirectory === 'string' ? d.workingDirectory : ''
+    return { selected: d.selected, runId: d.runId, inputs, workingDirectory, pendingApproval }
   } catch {
     return null
   }
@@ -140,7 +174,7 @@ function saveLauncherDraft(d: LauncherDraft) {
   } catch { /* storage denied or full — the draft is a convenience */ }
 }
 
-export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, embedded = false }: WorkflowLauncherProps = {}) {
+export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, embedded = false, def = null }: WorkflowLauncherProps = {}) {
   const startWorkflowRun = useStore(s => s.startWorkflowRun)
   const showNotice = useStore(s => s.showWorkflowNotice)
 
@@ -161,6 +195,10 @@ export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, em
   const pristine = useRef(!draftFits)
   const [submitting, setSubmitting] = useState(false)
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(draftFits ? draft!.pendingApproval : null)
+  // A project root, not a property of one workflow, so it is kept across workflows.
+  const [workingDirectory, setWorkingDirectory] = useState(draft?.workingDirectory ?? '')
+  // The server's refusal of the directory last submitted; cleared on any edit.
+  const [dirServerError, setDirServerError] = useState<string | null>(null)
 
   // A name chosen outside the launcher selects that workflow, with fresh rows.
   useEffect(() => {
@@ -168,19 +206,37 @@ export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, em
     pristine.current = true
     setInputs(EMPTY_ROWS)
     setRunId('')
+    setDirServerError(null)
     setSelected(name)
   }, [name])
 
+  const selectedDef = (def && def.name === selected ? def : undefined) ?? workflows.find(w => w.name === selected)
+  // The working directory applies only to a workflow known to be Python. Until
+  // its definition arrives the field stays hidden and nothing is sent.
+  const dirApplies = !!selectedDef && !isYamlWorkflow(selectedDef)
+  const dirToSend = dirApplies ? workingDirectory.trim() : ''
+  const dirError = dirApplies ? workingDirectoryError(dirToSend) : undefined
+  // A saved directory whose use is not known yet: whether it would be sent
+  // depends on the workflow's kind, so nothing runs until that is known.
+  const dirUnresolved = !selectedDef && workingDirectory.trim() !== ''
+
   // Any change to what would run invalidates a shown plan id. Compared against
   // the selection it was refused for, so restoring a draft doesn't clear it.
-  const currentDraft = draftKey(selected, inputs, runId)
+  // Skipped while the directory's use is unresolved, so a restored approval
+  // that covers a directory is not dropped before the definition arrives.
+  const currentDraft = draftKey(selected, inputs, runId, dirToSend)
   useEffect(() => {
+    if (dirUnresolved) return
     setPendingApproval(p => (p && p.forDraft !== currentDraft ? null : p))
-  }, [currentDraft])
+  }, [currentDraft, dirUnresolved])
+
+  // The form as it is now, for an answer that arrives after the user changed it.
+  const latest = useRef({ draft: currentDraft, state: { selected, runId, inputs, workingDirectory } })
+  latest.current = { draft: currentDraft, state: { selected, runId, inputs, workingDirectory } }
 
   useEffect(() => {
-    saveLauncherDraft({ selected, runId, inputs, pendingApproval })
-  }, [selected, runId, inputs, pendingApproval])
+    saveLauncherDraft({ selected, runId, inputs, workingDirectory, pendingApproval })
+  }, [selected, runId, inputs, workingDirectory, pendingApproval])
 
   // Validate (the `cao workflow validate` equivalent) lints the stored file.
   const [validation, setValidation] = useState<WorkflowValidation | null>(null)
@@ -278,6 +334,7 @@ export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, em
   const pickWorkflow = (name: string) => {
     // Rows belong to the previous workflow; let the new one's declaration replace them.
     pristine.current = true
+    setDirServerError(null)
     setSelected(name)
   }
 
@@ -294,7 +351,7 @@ export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, em
   // workflow's declared inputs and returns a 400 the store surfaces as a snackbar.
   // A value that can't take its declared type blocks the run with an inline error.
   const coerced = inputs.map(coerceInput)
-  const invalid = coerced.some((c, i) => c.error && inputs[i].key.trim())
+  const invalid = coerced.some((c, i) => c.error && inputs[i].key.trim()) || !!dirError || dirUnresolved
   const buildPayload = () => {
     const payload: Record<string, unknown> = {}
     inputs.forEach(({ key }, i) => {
@@ -304,18 +361,23 @@ export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, em
     return payload
   }
 
-  const selectedDef = workflows.find(w => w.name === selected)
-
   const run = async () => {
-    const outcome = await startWorkflowRun(selected, buildPayload(), runId.trim() || undefined)
+    const submitted = currentDraft
+    setDirServerError(null)
+    const outcome = await startWorkflowRun(selected, buildPayload(), runId.trim() || undefined, dirToSend || undefined)
+    // The form changed while the request was in flight, for example to another
+    // directory. The answer is about the draft that was sent, not the one shown,
+    // so neither its plan id nor its directory error may attach to the new one.
+    if (latest.current.draft !== submitted) return
     const next = outcome && 'approvalPlanId' in outcome
-      ? { planId: outcome.approvalPlanId, message: outcome.message, forDraft: currentDraft }
+      ? { planId: outcome.approvalPlanId, message: outcome.message, forDraft: submitted }
       : null
     setPendingApproval(next)
+    if (outcome && 'workingDirectoryError' in outcome) setDirServerError(outcome.workingDirectoryError)
     // A started run opens its page, which unmounts this launcher before the
     // state above renders, so the save effect never runs. Save here as well,
     // or the next mount restores the approved plan and offers to run it again.
-    saveLauncherDraft({ selected, runId, inputs, pendingApproval: next })
+    saveLauncherDraft({ ...latest.current.state, pendingApproval: next })
   }
 
   const submit = async () => {
@@ -331,11 +393,18 @@ export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, em
   const approveAndRun = async () => {
     if (!pendingApproval || submitting || invalid) return
     setSubmitting(true)
+    const approvedFor = pendingApproval.forDraft
     try {
       await api.approveWorkflowPlan(pendingApproval.planId)
       // The plan is approved: the box has done its job. If the resubmit is
       // refused again, run() shows the new plan.
       setPendingApproval(null)
+      // The form changed during the approval: run nothing rather than submit
+      // either the approved draft the user moved away from or one not approved.
+      if (latest.current.draft !== approvedFor) {
+        showNotice({ type: 'info', message: 'Plan approved. The form changed, so nothing was run; press Run workflow to run it as it is now.' })
+        return
+      }
       await run()
     } catch (e: any) {
       showNotice({ type: 'error', message: e?.detail || e?.message || 'Failed to approve plan' })
@@ -466,6 +535,37 @@ export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, em
               </div>
               )}
 
+              {dirUnresolved && (
+                <p className="text-xs text-gray-500" role="status">
+                  Checking whether this workflow takes a working directory…
+                </p>
+              )}
+
+              {dirApplies && (
+                <label className="block">
+                  <span className="text-xs text-gray-400">Working directory (optional)</span>
+                  <input
+                    aria-label="Working directory"
+                    aria-invalid={!!(dirError || dirServerError)}
+                    aria-describedby="workflow-working-directory-hint"
+                    value={workingDirectory}
+                    onChange={e => { setWorkingDirectory(e.target.value); setDirServerError(null) }}
+                    placeholder="cao-server's working directory"
+                    spellCheck={false}
+                    className={`mt-1 w-full rounded-lg border bg-gray-900 px-2 py-1 text-sm text-gray-200 font-mono ${dirError || dirServerError ? 'border-red-700' : 'border-gray-700'}`}
+                  />
+                  {dirError || dirServerError ? (
+                    <p id="workflow-working-directory-hint" className="mt-0.5 whitespace-pre-line text-xs text-red-400" role="alert">
+                      Working directory: {dirError || dirServerError}
+                    </p>
+                  ) : (
+                    <p id="workflow-working-directory-hint" className="mt-0.5 text-xs text-gray-500">
+                      The Python workflow's project root, as an absolute path.
+                    </p>
+                  )}
+                </label>
+              )}
+
               {embedded ? (
                 <details className="text-xs text-gray-500" open={runId ? true : undefined}>
                   <summary className="cursor-pointer select-none hover:text-gray-300">Run id (optional)</summary>
@@ -551,7 +651,8 @@ export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, em
                 <div role="alert" className="rounded-lg border border-amber-700/60 bg-amber-950/30 p-3 space-y-2">
                   <p className="text-sm text-amber-200">
                     This workflow plan needs your approval before it can run. Approving covers this
-                    script with exactly these inputs; changing either needs a new approval.
+                    script with exactly these inputs{dirToSend ? ' in this working directory' : ''}; changing
+                    any of them needs a new approval.
                   </p>
                   <p className="text-xs text-gray-400">
                     Plan id: <code className="break-all font-mono text-gray-300">{pendingApproval.planId}</code>

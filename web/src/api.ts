@@ -1494,7 +1494,12 @@ export const api = {
   // the :submit twin (not the blocking POST /workflows/runs) because a run that
   // drives real agents can take minutes; the run list/detail poll shows progress.
   // `inputs` maps the workflow's declared input names to values.
-  submitWorkflowRun: (body: { name_or_path: string; inputs?: Record<string, unknown>; run_id?: string }) =>
+  // `working_directory` is the script run's project root (absolute path); the
+  // server validates it and refuses an invalid one with a 422 rather than
+  // falling back. Omit it to run in cao-server's own working directory. The
+  // server ignores it for YAML workflows, so the launcher only sends it for
+  // Python workflows.
+  submitWorkflowRun: (body: { name_or_path: string; inputs?: Record<string, unknown>; run_id?: string; working_directory?: string }) =>
     fetchJSON<WorkflowRunAck>('/workflows/runs:submit', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

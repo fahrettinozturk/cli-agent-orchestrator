@@ -26,10 +26,13 @@ interface Snackbar {
 }
 
 // What starting a workflow run produced: the new run id, the plan id a human
-// must approve first (issue #583 approval gate), or null on any other error.
+// must approve first (issue #583 approval gate), the server's refusal of the
+// supplied working directory (shown inline by the launcher), or null on any
+// other error.
 export type StartRunOutcome =
   | { runId: string }
   | { approvalPlanId: string; message?: string }
+  | { workingDirectoryError: string }
   | null
 
 interface Store {
@@ -108,7 +111,9 @@ interface Store {
   // Workflow run controls. Each surfaces a snackbar,
   // refreshes the run list, and (re)selects the affected run so the detail pane
   // follows it live. startWorkflowRun resolves to a StartRunOutcome.
-  startWorkflowRun: (nameOrPath: string, inputs: Record<string, unknown>, runId?: string) => Promise<StartRunOutcome>
+  // workingDirectory (Python workflows only) is sent as `working_directory`;
+  // omitted, the server uses its own working directory as before.
+  startWorkflowRun: (nameOrPath: string, inputs: Record<string, unknown>, runId?: string, workingDirectory?: string) => Promise<StartRunOutcome>
   cancelWorkflowRun: (runId: string) => Promise<void>
   resumeWorkflowRun: (runId: string) => Promise<StartRunOutcome>
   setWorkflowEvents: (events: WorkflowEvent[], gaps: GapMarker[]) => void
@@ -347,12 +352,13 @@ export const useStore = create<Store>((set, get) => ({
     } catch { /* keep the last snapshot */ }
   },
 
-  startWorkflowRun: async (nameOrPath, inputs, runId) => {
+  startWorkflowRun: async (nameOrPath, inputs, runId, workingDirectory) => {
     try {
       const ack = await api.submitWorkflowRun({
         name_or_path: nameOrPath,
         inputs,
         run_id: runId || undefined,
+        ...(workingDirectory ? { working_directory: workingDirectory } : {}),
       })
       get().showWorkflowNotice({ type: 'success', message: `Started run ${ack.run_id}` })
       await get().fetchWorkflowRuns()
@@ -365,8 +371,14 @@ export const useStore = create<Store>((set, get) => ({
       if (e?.kind === 'approval_required' && typeof planId === 'string' && planId) {
         return { approvalPlanId: planId, message: e?.detail }
       }
+      const text = errorDetailText(e)
+      // A refused working directory goes back to the launcher, which shows it
+      // beside the field. The server never falls back to another directory.
+      if (workingDirectory && text && text.includes('working_directory')) {
+        return { workingDirectoryError: text }
+      }
       // A refused run, such as a 422 for a step param, shows every message the server sent.
-      get().showWorkflowNotice({ type: 'error', message: errorDetailText(e) || e?.message || 'Failed to start workflow run' })
+      get().showWorkflowNotice({ type: 'error', message: text || e?.message || 'Failed to start workflow run' })
       return null
     }
   },
