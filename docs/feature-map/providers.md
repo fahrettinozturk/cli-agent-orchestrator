@@ -193,6 +193,19 @@ Unit tests replay captured screens in `test/providers/fixtures/*_output.txt`.
 - **A Codex release with a new folder-trust dialog stalls startup.** CAO knows three
   versions of the dialog, the newest from Codex 0.156 (`providers/codex.py:251-263`).
   If a new release shows different text, the start waits out `provider_init_timeout`.
+- **Codex 0.177 looks ready before it is.** It draws its composer under a banner that
+  reads `loading`, then under the directory with a bare `? for shortcuts` footer, and
+  only then shows the folder-trust dialog. CAO waits for the `<model> · <dir>` status
+  line (or the idle gap with no dialog) before calling the start ready, so a task is
+  never typed into that dialog (`_startup_session_pending` in `providers/codex.py`;
+  frames in `test/providers/fixtures/codex_0177_startup_*.txt`).
+- **CAO answers a trust dialog only for the terminal's own directory.** The 0.156+
+  dialog names its folder. Any other folder, or one CAO can't compare, stops the start
+  with an error naming both, and CAO sends no key. Trust it in Codex yourself, or launch
+  in that folder.
+- **A dialog that appears just before a task is typed refuses the task.** `send_input`
+  re-reads the status as its last step and raises `TerminalInputBlockedError` ("nothing
+  was sent") instead of typing into a waiting dialog.
 
 ## kiro_cli
 

@@ -1,0 +1,11 @@
+
+  >_ OpenAI Codex (v0.177.3)
+     ~/Projects/SampleApp
+
+  Tip: Use the desktop app. Run codex app to open it. It installs automatically if needed.
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  GPT-6.3-Astra default · ~/Projects/SampleApp
+  ← for agents · ? for shortcuts

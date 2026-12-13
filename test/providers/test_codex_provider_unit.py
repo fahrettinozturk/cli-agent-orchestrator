@@ -3825,6 +3825,8 @@ class TestCodexProviderTrustPrompt:
         mock_backend.return_value.get_history.return_value = load_fixture(
             "codex_trust_dialog_v0167.txt"
         )
+        # The folder the dialog names is the terminal's own working directory.
+        mock_backend.return_value.get_pane_working_directory.return_value = "/tmp/demo"
         provider = CodexProvider("test1234", "test-session", "window-0")
         with patch(
             "cli_agent_orchestrator.providers.codex.time",
@@ -3889,6 +3891,7 @@ class TestCodexProviderTrustPrompt:
         mock_backend.return_value.get_history.return_value = self._dialog_with_cancel(
             "Quit", "quit"
         )
+        mock_backend.return_value.get_pane_working_directory.return_value = "/tmp/demo"
         provider = CodexProvider("test1234", "test-session", "window-0")
         with patch(
             "cli_agent_orchestrator.providers.codex.time",
@@ -3920,6 +3923,7 @@ class TestCodexProviderTrustPrompt:
             "v3": load_fixture("codex_trust_dialog_v0167.txt"),
         }
         mock_backend.return_value.get_history.return_value = screens[screen]
+        mock_backend.return_value.get_pane_working_directory.return_value = "/tmp/demo"
         provider = CodexProvider("test1234", "test-session", "window-0")
         with (
             caplog.at_level(logging.INFO),
@@ -3945,6 +3949,7 @@ class TestCodexProviderTrustPrompt:
         mock_backend.return_value.get_history.side_effect = frames(
             load_fixture("codex_trust_dialog_v0167.txt"), SETTLED
         )
+        mock_backend.return_value.get_pane_working_directory.return_value = "/tmp/demo"
         provider = CodexProvider("test1234", "test-session", "window-0")
         with patch("cli_agent_orchestrator.providers.codex.asyncio.sleep", new_callable=AsyncMock):
             result = await provider.initialize()

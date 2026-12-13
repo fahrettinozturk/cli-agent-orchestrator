@@ -6779,6 +6779,22 @@ def dispatch_input(
         # A refusal here raises before any of that bookkeeping runs.
         _refuse_if_provider_gone(terminal_id, provider, metadata)
 
+        # The waiting-dialog guard above read the status before the memory lookup.
+        # A dialog a CLI draws after its composer already looked idle (Codex
+        # 0.177's folder-trust dialog) can arrive in that gap; typed into, it
+        # drops the text and its Enter answers the dialog. Read again now, as the
+        # last thing before typing, and refuse the same way.
+        if provider or refuse_if_waiting:
+            latest_status = status_monitor.get_status(terminal_id)
+            if (
+                refuse_if_waiting and latest_status == TerminalStatus.WAITING_USER_ANSWER
+            ) or _dialog_blocks_orchestrated_input(provider, orchestration_type, latest_status):
+                raise TerminalInputBlockedError(
+                    f"Terminal {terminal_id} started waiting for a user answer before the "
+                    "input was typed; nothing was sent.",
+                    reason=TerminalInputBlockedReason.WAITING_USER_ANSWER,
+                )
+
         # Check how many Enter keys the provider needs after paste
         enter_count = provider.paste_enter_count if provider else 1
 

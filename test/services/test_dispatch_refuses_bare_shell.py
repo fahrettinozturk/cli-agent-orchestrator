@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from cli_agent_orchestrator.models.inbox import OrchestrationType
 from cli_agent_orchestrator.models.provider import ProviderType
 from cli_agent_orchestrator.models.terminal import (
     ProviderExitedInputBlockedError,
@@ -122,6 +123,34 @@ class TestDispatchRefusesBareShell:
             dispatch_input("1e293d67", TASK)
 
         harness.backend.send_keys.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("kwargs", "blocks_orchestrated"),
+        [
+            ({"refuse_if_waiting": True}, False),
+            ({"orchestration_type": OrchestrationType.HANDOFF}, True),
+        ],
+    )
+    def test_refuses_when_a_dialog_appears_before_typing(
+        self, harness, kwargs, blocks_orchestrated
+    ):
+        """The Codex 0.177 startup race: IDLE at the first read, then Codex 0.177's folder-trust
+        dialog (WAITING_USER_ANSWER) before the keystroke. The task is refused, not typed
+        into the dialog, so it is neither silently lost nor answered on the operator's behalf.
+        """
+        harness.backend.get_pane_current_command.return_value = "codex"
+        harness.provider.blocks_orchestrated_input_while_waiting_user_answer = blocks_orchestrated
+        harness.status_monitor.get_status.side_effect = [
+            TerminalStatus.IDLE,
+            TerminalStatus.IDLE,
+            TerminalStatus.WAITING_USER_ANSWER,
+        ]
+
+        with pytest.raises(TerminalInputBlockedError, match="nothing was sent"):
+            dispatch_input("1e293d67", TASK, **kwargs)
+
+        harness.backend.send_keys.assert_not_called()
+        harness.provider.record_dispatched_message.assert_not_called()
 
     def test_refusal_does_not_depend_on_initialized(self, harness):
         """A provider still mid-startup gets the same refusal as an initialized one."""

@@ -207,6 +207,19 @@ BARE_CLOCK_FOOTER_VERSIONS = ((0, 156, 0), (0, 159, 0))
 EXIT_CHECK_INTERVAL_S = 2.0
 # The startup banner names the running release: ">_ OpenAI Codex (v0.160.0)".
 BANNER_VERSION_PATTERN = r"OpenAI Codex \(v(\d+)\.(\d+)\.(\d+)"
+# Codex 0.177 draws its idle composer BEFORE its session has started: first
+# under a banner whose second line reads "loading", then under the working
+# directory with a bare "? for shortcuts" footer, and only then runs its
+# folder-trust check, which can put a "Trust this folder?" dialog over that
+# composer (captured from 0.177.3, test/providers/fixtures/codex_0177_startup_*).
+# A task typed in that window lands in the dialog: its text is dropped and its
+# Enter answers the dialog. The session has started once the status line
+# ("<model> · <dir>") is drawn under the composer.
+STARTUP_LOADING_LINE_PATTERN = r"^[\s│]*loading[\s│]*$"
+SESSION_STATUS_LINE_MIN_VERSION = (0, 177, 0)
+SESSION_STATUS_LINE_PATTERN = r"\S[^\S\n]+·[^\S\n]+[~/]"
+# The v3 trust dialog names the folder it asks about on the line under this one.
+TRUST_DIALOG_FOLDER_HEADER = r"^\s*Folder access\s*$"
 # A failed or interrupted turn ends with an error cell, not with the footer.
 ERROR_CELL_PATTERN = r"^■\s"
 # A Daybreak or content-filter refusal ends the turn on this info cell, with no
@@ -1508,6 +1521,65 @@ def _has_startup_idle_composer(clean_output: str) -> bool:
     return False
 
 
+def _startup_banner_loading(clean_output: str) -> bool:
+    """True when the newest startup banner still reads "loading" under its title."""
+    lines = clean_output.splitlines()
+    banner = None
+    for index, line in enumerate(lines):
+        if re.search(BANNER_VERSION_PATTERN, line):
+            banner = index
+    if banner is None:
+        return False
+    for line in lines[banner + 1 :]:
+        if line.strip(" │"):
+            return re.match(STARTUP_LOADING_LINE_PATTERN, line) is not None
+    return False
+
+
+def _startup_session_pending(clean_output: str) -> bool:
+    """True when a startup composer is drawn but Codex's session has not started.
+
+    Always while the banner reads "loading". From
+    ``SESSION_STATUS_LINE_MIN_VERSION`` on, also while no status line
+    (``SESSION_STATUS_LINE_PATTERN``) is drawn below the newest banner: those
+    releases draw the composer first and run the folder-trust check after it.
+    Older releases, and a frame whose banner has scrolled away, keep the
+    previous reading (False).
+    """
+    if _startup_banner_loading(clean_output):
+        return True
+    if _banner_version(clean_output) < SESSION_STATUS_LINE_MIN_VERSION:
+        return False
+    lines = clean_output.splitlines()
+    banner = max(
+        (i for i, line in enumerate(lines) if re.search(BANNER_VERSION_PATTERN, line)),
+        default=None,
+    )
+    if banner is None:
+        return False
+    return not any(re.search(SESSION_STATUS_LINE_PATTERN, line) for line in lines[banner + 1 :])
+
+
+def _trust_dialog_folder(clean_output: str) -> Optional[str]:
+    """The folder a v3 trust dialog asks about (the line under "Folder access"), or None.
+
+    Pass a capture with wrapped rows joined, so a long path is one line.
+    """
+    lines = clean_output.splitlines()
+    folder = None
+    for index, line in enumerate(lines[:-1]):
+        if re.match(TRUST_DIALOG_FOLDER_HEADER, line) and lines[index + 1].strip():
+            folder = lines[index + 1].strip()
+    return folder
+
+
+def _same_directory(left: Optional[str], right: Optional[str]) -> bool:
+    """True when both name the same existing-or-not path after ~ and symlink resolution."""
+    if not left or not right:
+        return False
+    return os.path.realpath(os.path.expanduser(left)) == os.path.realpath(os.path.expanduser(right))
+
+
 def _find_assistant_marker(text: str) -> Optional[re.Match[str]]:
     """Find the first ASSISTANT_PREFIX_PATTERN match in ``text`` whose line
     is not an MCP tool-call marker.
@@ -1749,6 +1821,8 @@ class CodexProvider(BaseProvider):
         # `❯` prompt theme reads as an idle composer) must not be vetoed into
         # ERROR by the pane command (#1018 review, P3-2).
         self._launched = False
+        # Why startup stopped at a trust dialog CAO would not answer, if it did.
+        self._startup_refusal: Optional[str] = None
         # Dispatch attribution is provider-local and intentionally ephemeral.
         # Screen parsing only reads snapshots; lifecycle hooks own mutations.
         self._dispatch_lock = threading.Lock()
@@ -2251,8 +2325,11 @@ class CodexProvider(BaseProvider):
         on (idle composer, first-run login menu, or the idle gap elapsing on a
         frame with no dialog), ``"blocked"`` when the outer cap was reached
         with a trust/update dialog or a half-drawn modal still on screen (a
-        dismissal key was ignored or the redraw stalled), and ``"unresolved"``
-        when the cap was reached on a frame this handler does not recognise.
+        dismissal key was ignored or the redraw stalled) or the banner still
+        reading "loading", ``"unresolved"`` when the cap was reached on a frame
+        this handler does not recognise, and ``"untrusted_folder"`` when a trust
+        dialog names a folder other than the terminal's working directory (no
+        key is sent; ``self._startup_refusal`` says which folder).
         ``initialize()`` fails on ``"blocked"``: a dialog this handler exists to
         dismiss must not be carried into readiness through the login-only
         WAITING_USER_ANSWER success path.
@@ -2318,6 +2395,9 @@ class CodexProvider(BaseProvider):
         trust_dismissed = False
         update_dismissed = False
         last_state: Optional[str] = None
+        # When a composer was first seen with Codex's session not yet started
+        # (see _startup_session_pending), or None while no such frame is up.
+        pending_since: Optional[float] = None
         while True:
             now = time.monotonic()
             if now >= outer_deadline:
@@ -2355,13 +2435,55 @@ class CodexProvider(BaseProvider):
                     for match in re.finditer(pattern, bottom_region)
                 ]
                 wording = max(headers)[1] if headers else "v1"
-                logger.info("Codex workspace trust prompt (%s) detected, auto-accepting", wording)
+                # Trust is granted only for the directory CAO launched Codex in
+                # (for a workflow run, the approved working directory). The v3
+                # dialog names its folder; any other folder, or one that cannot
+                # be compared, is left for the operator and startup stops.
+                launch_dir = await asyncio.to_thread(
+                    get_backend().get_pane_working_directory,
+                    self.session_name,
+                    self.window_name,
+                )
+                if not isinstance(launch_dir, str):
+                    launch_dir = None
+                folder = None
+                if wording == "v3":
+                    folder = _trust_dialog_folder(bottom_region)
+                    if not _same_directory(folder, launch_dir):
+                        # A long path wraps at the pane width: read it again with
+                        # the wrapped rows joined before deciding it differs.
+                        joined = await asyncio.to_thread(
+                            get_backend().get_history,
+                            self.session_name,
+                            self.window_name,
+                            join_wrapped=True,
+                        )
+                        if isinstance(joined, str):
+                            folder = _trust_dialog_folder(
+                                strip_terminal_escapes(re.sub(ANSI_CODE_PATTERN, "", joined))
+                            )
+                    if not _same_directory(folder, launch_dir):
+                        self._startup_refusal = (
+                            f"Codex asks to trust {folder or 'a folder it did not name'}, which is "
+                            f"not this terminal's working directory ({launch_dir or 'unknown'}). "
+                            "CAO trusts only the directory it launched Codex in, so it did not "
+                            "answer. Trust that folder in Codex yourself, or launch in it."
+                        )
+                        logger.error("Terminal %s: %s", self.terminal_id, self._startup_refusal)
+                        return "untrusted_folder"
+                logger.info(
+                    "Codex workspace trust prompt (%s) detected for %s, accepting it for the "
+                    "terminal's own working directory",
+                    wording,
+                    folder or launch_dir,
+                )
                 status_monitor.notify_input_sent(self.terminal_id)
                 await asyncio.to_thread(
                     get_backend().send_special_key, self.session_name, self.window_name, "Enter"
                 )
                 trust_dismissed = True
                 any_prompt_handled = True
+                pending_since = None
                 last_prompt_time = time.monotonic()  # reset idle timer
                 await asyncio.sleep(1.0)
                 continue
@@ -2387,6 +2509,7 @@ class CodexProvider(BaseProvider):
                 )
                 update_dismissed = True
                 any_prompt_handled = True
+                pending_since = None
                 last_prompt_time = time.monotonic()  # reset idle timer
                 await asyncio.sleep(1.0)
                 continue
@@ -2412,7 +2535,12 @@ class CodexProvider(BaseProvider):
             # after the gap returned the handler onto it. Quiet means a fresh
             # frame with no prompt on it, ``idle_gap`` seconds after the last one
             # was answered.
-            if any_prompt_handled and not has_dialog and now - last_prompt_time >= idle_gap:
+            if (
+                any_prompt_handled
+                and not has_dialog
+                and not _startup_banner_loading(clean_output)
+                and now - last_prompt_time >= idle_gap
+            ):
                 # No new prompt within the idle gap — startup settled.
                 return "settled"
 
@@ -2439,8 +2567,28 @@ class CodexProvider(BaseProvider):
             # veto (a spinner or an approval prompt in the tail means the
             # composer is not idle yet).
             if live == "composer" and _has_startup_idle_composer(clean_output):
+                if _startup_session_pending(clean_output):
+                    # Codex 0.177+ draws this composer before its session starts
+                    # and its folder-trust dialog can still appear over it. A
+                    # banner that reads "loading" never settles; a composer
+                    # without the session status line settles only after the
+                    # idle gap has passed with no dialog, for a status line that
+                    # a configuration may hide.
+                    last_state = "loading" if _startup_banner_loading(clean_output) else "pending"
+                    if pending_since is None:
+                        pending_since = now
+                    if last_state == "loading" or now - pending_since < idle_gap:
+                        await asyncio.sleep(1.0)
+                        continue
+                    logger.info(
+                        "Codex composer shown for %ss with no session status line and no "
+                        "dialog; treating startup as settled",
+                        idle_gap,
+                    )
+                    return "settled"
                 logger.info("Codex started — idle prompt visible, no blocking dialog")
                 return "settled"
+            pending_since = None
 
             await asyncio.sleep(1.0)
 
@@ -2453,7 +2601,7 @@ class CodexProvider(BaseProvider):
                 pane_tail = "\n".join(output.splitlines()[-10:])
         except Exception:
             pass
-        blocked = last_state in ("trust", "update", "transitional")
+        blocked = last_state in ("trust", "update", "transitional", "loading")
         logger.error(
             "Codex startup prompt handler hit its provider_init_timeout outer cap (%ss) — %s. "
             "Pane tail:\n%s",
@@ -2620,6 +2768,8 @@ class CodexProvider(BaseProvider):
         # gap for one provider cannot silently truncate codex's whole handler
         # and leave a late dialog undismissed.
         outcome = await self._handle_trust_prompt(outer_timeout=float(init_timeout))
+        if outcome == "untrusted_folder":
+            raise ProviderError(self._startup_refusal or "Codex asks to trust another folder")
         if outcome == "blocked":
             # The handler's own hard cap failed: a trust/update dialog (or a
             # modal mid-redraw) is still up. Letting the readiness wait below
@@ -2628,7 +2778,7 @@ class CodexProvider(BaseProvider):
             # assign/handoff is then refused into (round-5 review of #731).
             raise TimeoutError(
                 f"Codex startup prompt could not be dismissed within {init_timeout}s: "
-                "a trust or update dialog is still on screen"
+                "a trust or update dialog is still on screen, or the banner still reads loading"
             )
         if outcome == "unresolved":
             # The handler ran to its cap having seen neither a prompt nor a
