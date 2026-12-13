@@ -188,6 +188,13 @@ Unit tests replay captured screens in `test/providers/fixtures/*_output.txt`.
   `[sandbox_*]` tables in `~/.codex/config.toml`, network settings included, are inert.
   `codexProfile` drops `--yolo`, but `allowedTools: ["*"]` forces it back
   (`providers/codex.py:1718-1771`; [codex-cli.md](../codex-cli.md#launch-flags)).
+- **A restricted Codex worker is told its grant in Codex's own tool names.** CAO's
+  names (`fs_read`, `fs_list`, `execute_bash`) match no Codex tool, and an architect told
+  only "You only have access to these tools: fs_read, fs_list, execute_bash" treated
+  `exec_command` as forbidden and returned BLOCKED. The instruction now maps each grant
+  (`execute_bash` and reading to `exec_command`, `fs_write` to `apply_patch`) and says
+  what is not granted (`_codex_tool_instruction` in `providers/codex.py`). It is prompt
+  text only: Codex's sandbox and approval policy still enforce the limits.
 - **A `codexProfile` with `approval_policy = "never"` still returns workflow output.**
   Codex 0.177 asks before each MCP tool call, and under "never" it refuses the call
   instead ("MCP tool call requires approval, but approval policy is never"). A

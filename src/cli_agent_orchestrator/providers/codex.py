@@ -1588,6 +1588,64 @@ def _same_directory(left: Optional[str], right: Optional[str]) -> bool:
     return os.path.realpath(os.path.expanduser(left)) == os.path.realpath(os.path.expanduser(right))
 
 
+def _codex_tool_instruction(allowed: list[str]) -> str:
+    """The tool policy sentence for a restricted Codex worker, in Codex's own tool names.
+
+    CAO's vocabulary (``fs_read``, ``fs_list``, ``execute_bash``) names no Codex
+    tool. Told only "You only have access to these tools: fs_read, fs_list,
+    execute_bash", a live read-only architect looked those names up, found none,
+    treated ``exec_command`` as forbidden and returned BLOCKED without reading
+    the repository. This keeps the grant and says what each part means here.
+    Enforcement stays where it is: Codex's sandbox and approval policy (from
+    ``codexProfile``) and CAO's MCP tool gate; this text only stops the model
+    reading its own grant as a refusal.
+    """
+    from cli_agent_orchestrator.utils.tool_mapping import tool_constraint_instruction
+
+    if not allowed:
+        return tool_constraint_instruction(allowed)
+    grants = set(allowed)
+    builtin = "@builtin" in grants
+    shell = builtin or "execute_bash" in grants
+    write = builtin or bool(grants & {"fs_write", "fs_*"})
+    read = shell or write or bool(grants & {"fs_read", "fs_list"})
+    lines = [
+        f"Your CAO tool grant is: {', '.join(allowed)}. These are CAO capability names, "
+        "not Codex tool names. In this Codex session they mean:"
+    ]
+    if shell:
+        lines.append(
+            "- execute_bash: run shell commands with exec_command (write_stdin for a "
+            "running command). Codex's sandbox and approval settings still apply."
+        )
+    if read:
+        how = "for example" if shell else "only read-only commands such as"
+        label = ", ".join(n for n in ("fs_read", "fs_list") if n in grants) or "reading files"
+        lines.append(
+            f"- {label}: read and list files with exec_command, "
+            f"{how} cat, sed -n, ls, find, rg, git status, git log, git show and git diff."
+        )
+    if write:
+        lines.append("- fs_write: edit files with apply_patch.")
+    else:
+        lines.append(
+            "- fs_write is not granted: do not use apply_patch, and do not run commands "
+            "meant to create, edit or delete files. Running tests or builds to check the "
+            "code is inspection, not editing."
+        )
+    if builtin or "web_fetch" in grants:
+        lines.append("- web_fetch: Codex's web search.")
+    for entry in allowed:
+        if entry.startswith("@") and entry != "@builtin":
+            lines.append(f"- {entry}: the tools of the {entry[1:].split('/')[0]} MCP server.")
+    lines.append(
+        "Calling these through Codex's code-mode exec wrapper is fine. Other Codex tools "
+        "(for example image generation, goals, or creating threads and worktrees) are "
+        "not part of the grant."
+    )
+    return "\n".join(lines)
+
+
 def _declares_cao_server(mcp_servers: Any) -> bool:
     """True when a profile's ``mcpServers`` holds CAO's own MCP server (by shape)."""
     if not isinstance(mcp_servers, dict):
@@ -2123,11 +2181,8 @@ class CodexProvider(BaseProvider):
             # restrictions are active (not unrestricted "*").
             if self._allowed_tools is not None and "*" not in self._allowed_tools:
                 from cli_agent_orchestrator.constants import SECURITY_PROMPT
-                from cli_agent_orchestrator.utils.tool_mapping import (
-                    tool_constraint_instruction,
-                )
 
-                tool_constraint = f"\n{tool_constraint_instruction(self._allowed_tools)}\n"
+                tool_constraint = f"\n{_codex_tool_instruction(self._allowed_tools)}\n"
                 # The tool list above named only fs_read, fs_list and
                 # execute_bash, so a read-only architect declined to call
                 # workflow_return ("my assigned role restricts tool access")

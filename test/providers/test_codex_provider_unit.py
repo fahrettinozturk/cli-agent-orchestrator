@@ -705,7 +705,8 @@ class TestCodexBuildCommandExtra:
             command = provider._build_codex_command()
 
         instructions = read_developer_instructions_file(command)
-        assert "You only have access to these tools: fs_read, fs_list" in instructions
+        assert "Your CAO tool grant is: fs_read, fs_list." in instructions
+        assert "read and list files with exec_command" in instructions
         assert "Original system prompt." in instructions
         # SECURITY_PROMPT lives in constants; assert on a stable substring
         # rather than importing the constant into the test fixture.
@@ -733,7 +734,7 @@ class TestCodexBuildCommandExtra:
             command = provider._build_codex_command()
 
         instructions = read_developer_instructions_file(command)
-        assert "You only have access to these tools: fs_read, fs_list, execute_bash" in instructions
+        assert "Your CAO tool grant is: fs_read, fs_list, execute_bash." in instructions
         assert "you may also call the cao-mcp-server tool workflow_return" in instructions
         for other in ("handoff", "assign", "send_message", "complete_assignment"):
             assert f"tool {other}" not in instructions
@@ -8027,3 +8028,46 @@ class TestCodexAccountNoticeAtStartup:
         )
         provider = CodexProvider("test1234", "test-session", "window-0")
         assert provider.get_status(pane) == TerminalStatus.COMPLETED
+
+
+class TestCodexToolInstruction:
+    """CAO grant names mapped to the tools Codex actually exposes.
+
+    A live read-only architect told only "You only have access to these tools:
+    fs_read, fs_list, execute_bash" found no tool by those names, treated
+    exec_command as forbidden and returned BLOCKED without reading the repo.
+    """
+
+    def test_bridge_grant_names_the_native_tools(self):
+        from cli_agent_orchestrator.providers.codex import _codex_tool_instruction
+
+        text = _codex_tool_instruction(["fs_read", "fs_list", "execute_bash"])
+        assert "not Codex tool names" in text
+        assert "execute_bash: run shell commands with exec_command" in text
+        assert "fs_read, fs_list: read and list files with exec_command" in text
+        assert "git show" in text
+        assert "fs_write is not granted: do not use apply_patch" in text
+        assert "Running tests or builds to check the code is inspection" in text
+        assert "You only have access to these tools" not in text
+
+    def test_read_only_grant_without_a_shell_allows_only_inspection_commands(self):
+        from cli_agent_orchestrator.providers.codex import _codex_tool_instruction
+
+        text = _codex_tool_instruction(["fs_read"])
+        assert "execute_bash" not in text.split("mean:")[1]
+        assert "- fs_read: read and list files with exec_command, only read-only commands" in text
+
+    def test_write_grant_maps_to_apply_patch(self):
+        from cli_agent_orchestrator.providers.codex import _codex_tool_instruction
+
+        text = _codex_tool_instruction(["fs_read", "fs_write", "@cao-mcp-server"])
+        assert "fs_write: edit files with apply_patch." in text
+        assert "not granted" not in text
+        assert "@cao-mcp-server: the tools of the cao-mcp-server MCP server." in text
+
+    def test_empty_grant_still_denies_everything(self):
+        from cli_agent_orchestrator.providers.codex import _codex_tool_instruction
+
+        assert _codex_tool_instruction([]) == (
+            "You may not use any tools. Do not attempt to call one."
+        )
