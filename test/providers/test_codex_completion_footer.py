@@ -1410,6 +1410,35 @@ class TestCaoToolsAreNotDeferred:
         assert 'mcp_servers.cao-mcp-server.omit_tools_from=["deferred"]' in command
         assert "mcp_servers.other.omit_tools_from" not in command
 
+    @patch("cli_agent_orchestrator.providers.codex.agent_profiles.load_agent_profile")
+    def test_only_workflow_return_is_preapproved_under_a_codex_profile(self, mock_load_profile):
+        """Codex 0.177 refused workflow_return under a read-only profile whose
+        approval_policy is "never" ("MCP tool call requires approval, but
+        approval policy is never"), so the architect step failed INVALID_OUTPUT.
+        Only that tool is approved; the profile's sandbox and policy stay."""
+        profile = MagicMock()
+        profile.model = None
+        profile.system_prompt = ""
+        profile.codexProfile = "agent_bridge_readonly"
+        profile.codexConfig = None
+        profile.mcpServers = {
+            "cao-mcp-server": {"type": "stdio", "command": "cao-mcp-server", "args": []},
+            "other": {"type": "stdio", "command": "other-server", "args": []},
+        }
+        mock_load_profile.return_value = profile
+
+        command = CodexProvider(
+            "test1234", "test-session", "window-0", "architect"
+        )._build_codex_command()
+
+        assert "--profile agent_bridge_readonly" in command
+        assert "--yolo" not in command
+        assert "mcp_servers.cao-mcp-server.tools.workflow_return.approval_mode=" in command
+        assert command.count("approval_mode") == 1
+        assert "default_tools_approval_mode" not in command
+        assert "approval_policy" not in command
+        assert "sandbox_mode" not in command
+
     def test_poller_recheck_reads_the_screen(self):
         assert CodexProvider.status_recheck_uses_screen is True
 

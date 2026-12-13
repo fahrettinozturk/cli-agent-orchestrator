@@ -543,6 +543,8 @@ class TestCodexBuildCommand:
             "CAO_MEMORY_API_URL",
             "CAO_PROJECT_ID",
             "CAO_MCP_REQUEST_TIMEOUT",
+            "CAO_WORKFLOW_RUN_ID",
+            "CAO_WORKFLOW_STEP_ID",
         ]
         assert overrides["cao-mcp-server"]["env_vars"] == ["CAO_TERMINAL_ID"]
         assert overrides["replaced"]["env_vars"] == ["CAO_TERMINAL_ID"]
@@ -708,6 +710,33 @@ class TestCodexBuildCommandExtra:
         # SECURITY_PROMPT lives in constants; assert on a stable substring
         # rather than importing the constant into the test fixture.
         assert "NEVER" in instructions  # "NEVER read/output: ~/.aws/credentials..."
+        assert "workflow_return" not in instructions
+
+    @patch("cli_agent_orchestrator.providers.codex.agent_profiles.load_agent_profile")
+    def test_restricted_worker_is_told_it_may_return_workflow_output(self, mock_load, tmp_path):
+        """A live read-only architect declined workflow_return because the
+        tool list named only its shell and file tools ("my assigned role
+        restricts tool access"). With CAO's server declared, the instructions
+        name that one tool; the tool list itself is unchanged."""
+        mock_profile = MagicMock()
+        mock_profile.model = None
+        mock_profile.system_prompt = "Original system prompt."
+        mock_profile.mcpServers = {"cao-mcp-server": {"command": "cao-mcp-server", "args": []}}
+        mock_profile.codexProfile = "agent_bridge_readonly"
+        mock_profile.codexConfig = None
+        mock_load.return_value = mock_profile
+
+        provider = CodexProvider(
+            "tid", "sess", "win", "agent", allowed_tools=["fs_read", "fs_list", "execute_bash"]
+        )
+        with patch("cli_agent_orchestrator.providers.codex.CAO_HOME_DIR", tmp_path):
+            command = provider._build_codex_command()
+
+        instructions = read_developer_instructions_file(command)
+        assert "You only have access to these tools: fs_read, fs_list, execute_bash" in instructions
+        assert "you may also call the cao-mcp-server tool workflow_return" in instructions
+        for other in ("handoff", "assign", "send_message", "complete_assignment"):
+            assert f"tool {other}" not in instructions
 
     @patch("cli_agent_orchestrator.providers.codex.agent_profiles.load_agent_profile")
     def test_long_system_prompt_keeps_launch_line_short(self, mock_load, tmp_path):

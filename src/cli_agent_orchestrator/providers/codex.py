@@ -38,6 +38,9 @@ from cli_agent_orchestrator.utils.mcp_resolution import (
 from cli_agent_orchestrator.utils.terminal import wait_for_shell, wait_until_status
 from cli_agent_orchestrator.utils.text import strip_terminal_escapes
 
+# CAO's structured-return MCP tool (mcp_server/server.py).
+WORKFLOW_RETURN_TOOL = "workflow_return"
+
 logger = logging.getLogger(__name__)
 
 _CAO_WORKER_MCP_ENV_VARS = (
@@ -49,6 +52,11 @@ _CAO_WORKER_MCP_ENV_VARS = (
     "CAO_MEMORY_API_URL",
     "CAO_PROJECT_ID",
     "CAO_MCP_REQUEST_TIMEOUT",
+    # workflow_return reads the step identity from these. Codex gives a stdio
+    # MCP server only the variables named here, not the worker's environment,
+    # so without them every Codex workflow step fails INVALID_OUTPUT.
+    "CAO_WORKFLOW_RUN_ID",
+    "CAO_WORKFLOW_STEP_ID",
 )
 
 # Regex patterns for Codex output analysis
@@ -1580,6 +1588,19 @@ def _same_directory(left: Optional[str], right: Optional[str]) -> bool:
     return os.path.realpath(os.path.expanduser(left)) == os.path.realpath(os.path.expanduser(right))
 
 
+def _declares_cao_server(mcp_servers: Any) -> bool:
+    """True when a profile's ``mcpServers`` holds CAO's own MCP server (by shape)."""
+    if not isinstance(mcp_servers, dict):
+        return False
+    for server_config in mcp_servers.values():
+        cfg = server_config if isinstance(server_config, dict) else None
+        if cfg is None and hasattr(server_config, "model_dump"):
+            cfg = server_config.model_dump(exclude_none=True)
+        if isinstance(cfg, dict) and is_bundled_cao_server(cfg):
+            return True
+    return False
+
+
 def _find_assistant_marker(text: str) -> Optional[re.Match[str]]:
     """Find the first ASSISTANT_PREFIX_PATTERN match in ``text`` whose line
     is not an MCP tool-call marker.
@@ -2107,6 +2128,19 @@ class CodexProvider(BaseProvider):
                 )
 
                 tool_constraint = f"\n{tool_constraint_instruction(self._allowed_tools)}\n"
+                # The tool list above named only fs_read, fs_list and
+                # execute_bash, so a read-only architect declined to call
+                # workflow_return ("my assigned role restricts tool access")
+                # and the step failed INVALID_OUTPUT. The MCP tool gate
+                # already lets a terminal call it whatever its allowlist says
+                # (CAO_CALLBACK_TOOLS), and it is the one CAO tool approved
+                # above; say so whenever the profile declares CAO's server.
+                if _declares_cao_server(profile.mcpServers):
+                    tool_constraint += (
+                        f"When a workflow step asks for structured output, you may "
+                        f"also call the cao-mcp-server tool {WORKFLOW_RETURN_TOOL} "
+                        f"to return it.\n"
+                    )
                 system_prompt = SECURITY_PROMPT + tool_constraint + system_prompt
 
             if system_prompt:
@@ -2288,6 +2322,22 @@ class CodexProvider(BaseProvider):
                     # reject keys that their MCP server config does not know.
                     if is_cao_server:
                         command_parts.extend(["-c", f'{prefix}.omit_tools_from=["deferred"]'])
+                        # Codex 0.177 asks before every MCP tool call. A
+                        # profile that keeps its own approval policy
+                        # (codexProfile, e.g. read-only with "never") then
+                        # refuses workflow_return with "MCP tool call requires
+                        # approval, but approval policy is never", and every
+                        # structured workflow step fails as INVALID_OUTPUT.
+                        # workflow_return only posts this step's own output
+                        # for the run that launched the terminal, so approve
+                        # that one tool; every other CAO tool, the sandbox and
+                        # the approval policy stay as the profile set them.
+                        command_parts.extend(
+                            [
+                                "-c",
+                                f'{prefix}.tools.{WORKFLOW_RETURN_TOOL}.approval_mode="approve"',
+                            ]
+                        )
 
             # Inline Codex config overrides (-c key=value). Lets a profile set
             # per-agent Codex knobs — reasoning effort, service tier, fast mode,

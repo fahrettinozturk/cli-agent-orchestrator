@@ -188,6 +188,13 @@ Unit tests replay captured screens in `test/providers/fixtures/*_output.txt`.
   `[sandbox_*]` tables in `~/.codex/config.toml`, network settings included, are inert.
   `codexProfile` drops `--yolo`, but `allowedTools: ["*"]` forces it back
   (`providers/codex.py:1718-1771`; [codex-cli.md](../codex-cli.md#launch-flags)).
+- **A `codexProfile` with `approval_policy = "never"` still returns workflow output.**
+  Codex 0.177 asks before each MCP tool call, and under "never" it refuses the call
+  instead ("MCP tool call requires approval, but approval policy is never"). A
+  workflow step then fails `INVALID_OUTPUT` even though the agent called
+  `workflow_return`. CAO passes `tools.workflow_return.approval_mode="approve"` for its
+  own MCP server only. Its other tools, the sandbox and the policy stay as the profile
+  sets them.
 - **The launch command shows the reasoning effort CAO requested.** CAO sends
   `model_reasoning_effort` as a `-c` override (`providers/codex.py:1988-1992`).
 - **A Codex release with a new folder-trust dialog stalls startup.** CAO knows three
