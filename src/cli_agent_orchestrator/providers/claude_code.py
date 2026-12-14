@@ -183,8 +183,14 @@ IDLE_PROMPT_PATTERN = r"[>❯][\s\xa0]"  # Handle both old ">" and new "❯" pro
 # "↑/↓ to navigate" or "Enter to confirm ·". Anchored to the same-line "[ \t]*·[ \t]*Tab to amend"
 # chrome structure so completed prose mentioning "Esc to cancel" or "Tab to amend" without the
 # "·" separator does not false-match.
+#
+# Claude Code 2.1.346 renders the same dialogs with a lowercase, reordered footer:
+# "tab to amend · ctrl+x r to report unwanted prompt · esc to cancel". Matched only as that
+# same-line "·"-separated chain from "tab to amend" to "esc to cancel" (any middle entries), so
+# prose that merely mentions either phrase still does not false-match.
 WAITING_USER_ANSWER_PATTERN = (
     r"↑/↓ to navigate|Enter to confirm[ \t]*·|Esc to cancel[ \t]*·[ \t]*Tab to amend"
+    r"|tab to amend[ \t]*·(?:[^\n·]*·)*[ \t]*esc to cancel"
 )
 PLAN_APPROVAL_PATTERN = r"Would you like to proceed\?"
 TRUST_PROMPT_PATTERN = r"Yes, I trust this folder"  # Workspace trust dialog
@@ -1797,7 +1803,9 @@ class ClaudeCodeProvider(BaseProvider):
     # The raw rolling window never holds this TUI's input box mid-turn (GH #865).
     status_recheck_uses_screen = True
 
-    def get_status_from_screen(self, screen_lines: List[str]) -> TerminalStatus:
+    def get_status_from_screen(
+        self, screen_lines: List[str], *, _confirm_waiting: bool = True
+    ) -> TerminalStatus:
         """Detect status from a pyte-composited viewport (escape-free rows).
 
         Anchors on the bottom of the rendered screen — exactly what a human
@@ -1894,6 +1902,12 @@ class ClaudeCodeProvider(BaseProvider):
             and not re.search(BYPASS_PROMPT_PATTERN, joined)
             and not re.search(MODEL_UPGRADE_PROMPT_PATTERN, joined)
         ):
+            if _confirm_waiting:
+                pane_rows = self._rendered_pane_rows()
+                if pane_rows is not None:
+                    pane_status = self.get_status_from_screen(pane_rows, _confirm_waiting=False)
+                    if pane_status != TerminalStatus.WAITING_USER_ANSWER:
+                        return pane_status
             return TerminalStatus.WAITING_USER_ANSWER
 
         # Background task still running (GH #392): "✻ Waiting for N dynamic
@@ -1920,6 +1934,26 @@ class ClaudeCodeProvider(BaseProvider):
             return TerminalStatus.IDLE
 
         return TerminalStatus.UNKNOWN
+
+    def _rendered_pane_rows(self) -> Optional[List[str]]:
+        """The tmux pane as it is drawn now, as escape-free rows, or None.
+
+        The StatusMonitor's composited screen is larger than the pane (see
+        PYTE_SCREEN_ROWS). When Claude Code redraws a finished turn inside its
+        pane-sized viewport it leaves the rows below untouched, so an answered
+        permission dialog can stay on the composited screen's bottom rows and
+        read WAITING_USER_ANSWER after the turn has finished (observed live with
+        Claude Code 2.1.346: a workflow step never completed). A WAITING verdict
+        is confirmed against the real pane; when the pane cannot be read the
+        verdict stands, so a real prompt is never hidden.
+        """
+        try:
+            rendered = get_backend().get_history(self.session_name, self.window_name)
+        except Exception:  # noqa: BLE001 — confirmation is best-effort
+            return None
+        if not isinstance(rendered, str) or not rendered.strip():
+            return None
+        return strip_terminal_escapes(rendered).splitlines()
 
     @property
     def paste_submit_delay(self) -> float:

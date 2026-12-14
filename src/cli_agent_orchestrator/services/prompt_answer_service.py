@@ -98,6 +98,98 @@ def prompt_chip_answers(provider: str, output: str) -> list[str]:
     return []
 
 
+# Claude Code's numbered choice menu, as its permission dialogs render it:
+#
+#    Do you want to proceed?
+#    ❯ 1. Yes
+#      2. Yes, and always allow access to /home/user/project from this project
+#      3. No
+#
+#    Esc to cancel · Tab to amend
+#
+# The cursor row "❯ N." anchors the menu; the option rows are the consecutive
+# "N. label" rows around it. Pressing an option's number selects it. Blank rows
+# are dropped first: the server reads the raw terminal stream, where Claude Code
+# positions each row with a cursor move that strip_terminal_escapes turns into
+# an extra line break, so "❯ 1. Yes" and "2. No" arrive with a blank between.
+_CLAUDE_MENU_ROW = re.compile(r"^[ \t]*(?:❯[ \t]+)?(\d{1,2})\.[ \t]+(\S.*?)[ \t]*$")
+_CLAUDE_MENU_CURSOR = re.compile(r"^[ \t]*❯[ \t]+\d{1,2}\.[ \t]+\S")
+_CLAUDE_MENU_BOTTOM_LINES = 25
+# A choice that changes more than this one request: it allows future requests
+# too, or switches the session's permission mode. The UI asks once more first.
+_PERSISTENT_CHOICE = re.compile(
+    r"don't ask again|do not ask again|always allow|allow all|for this session|"
+    r"auto mode|auto-accept|accept edits|bypass|yolo|don't ask|remember",
+    re.IGNORECASE,
+)
+
+
+def _claude_menu_choices(output: str) -> list[tuple[str, str]]:
+    """The (number, label) rows of the numbered menu at the bottom of a Claude Code screen."""
+    from cli_agent_orchestrator.utils.text import strip_terminal_escapes
+
+    lines = [line for line in strip_terminal_escapes(output).splitlines() if line.strip()][
+        -_CLAUDE_MENU_BOTTOM_LINES:
+    ]
+    cursor = max((i for i, line in enumerate(lines) if _CLAUDE_MENU_CURSOR.match(line)), default=-1)
+    if cursor < 0:
+        return []
+    start = cursor
+    while start > 0 and _CLAUDE_MENU_ROW.match(lines[start - 1]):
+        start -= 1
+    rows: list[tuple[str, str]] = []
+    for line in lines[start:]:
+        match = _CLAUDE_MENU_ROW.match(line)
+        if not match:
+            break
+        rows.append((match.group(1), match.group(2)))
+    numbers = [int(number) for number, _ in rows]
+    # Exactly 1..N in order, so a number key selects the row shown with it.
+    if len(rows) < 2 or numbers != list(range(1, len(rows) + 1)):
+        return []
+    return rows
+
+
+def _codex_choice_label(answer: str, output: str) -> str:
+    from cli_agent_orchestrator.utils.text import strip_terminal_escapes
+
+    marker = {"y": "(y)", "p": "(p)", "n": "(esc)"}[answer]
+    for line in reversed(strip_terminal_escapes(output).splitlines()):
+        if marker in line:
+            label = re.sub(r"^[\s›>]*\d+\.\s*", "", line).strip()
+            if label:
+                return label
+    return {"y": "Yes, proceed", "p": "Yes, and don't ask again", "n": "No"}[answer]
+
+
+def prompt_answer_choices(provider: str, output: str) -> list[Dict[str, object]]:
+    """The answers a waiting prompt accepts, each with the label the provider shows for it.
+
+    ``persistent`` marks a choice that allows more than the request on screen (future
+    requests, or a different permission mode), so a client can ask once more.
+    """
+    if provider == "claude_code":
+        return [
+            {
+                "answer": number,
+                "label": label,
+                "persistent": bool(_PERSISTENT_CHOICE.search(label)),
+            }
+            for number, label in _claude_menu_choices(output)
+        ]
+    choices: list[Dict[str, object]] = []
+    for answer in prompt_chip_answers(provider, output):
+        label = _codex_choice_label(answer, output) if provider == "codex" else answer
+        choices.append(
+            {
+                "answer": answer,
+                "label": label,
+                "persistent": answer == "p" or bool(_PERSISTENT_CHOICE.search(str(label))),
+            }
+        )
+    return choices
+
+
 def dispatch_http_prompt_chip(
     terminal_id: str,
     answer: str,
@@ -113,6 +205,12 @@ def dispatch_http_prompt_chip(
                 "Answering numbered Hermes prompts from the phone is not available yet; "
                 "use the arrow keys and Enter, or open the live terminal."
             )
+    if provider == "claude_code":
+        # Only a number shown in the menu on screen now; pressing it selects that row.
+        if answer not in {number for number, _ in _claude_menu_choices(output)}:
+            raise UnsupportedPromptAnswerError("unsupported_prompt_answer")
+        send_key(answer)
+        return {"success": True, "terminal_id": terminal_id, "message": "Prompt answer delivered."}
     if answer not in prompt_chip_answers(provider, output):
         raise UnsupportedPromptAnswerError("unsupported_prompt_answer")
     if provider == "codex":

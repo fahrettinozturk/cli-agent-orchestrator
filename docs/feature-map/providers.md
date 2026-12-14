@@ -117,6 +117,22 @@ Unit tests replay captured screens in `test/providers/fixtures/*_output.txt`.
 
 ## What usually lies (all providers)
 
+- **A Claude Code permission dialog is recognised by its footer, which changes between
+  versions.** 2.1.310 draws `Esc to cancel · Tab to amend`; 2.1.346 draws
+  `tab to amend · ctrl+x r to report unwanted prompt · esc to cancel`. Both are in
+  `WAITING_USER_ANSWER_PATTERN`; an unmatched new footer reads COMPLETED and a workflow step
+  stalls at the dialog with nothing asking you to answer it. Drive: capture the pane of a
+  waiting worker (`tmux capture-pane -p -t <pane>`) and check
+  `ClaudeCodeProvider(...).get_status(text)` reads `waiting_user_answer`.
+- **The monitor's composited screen (400x200) is bigger than the pane.** Claude Code redraws
+  a finished turn inside its pane-sized viewport and leaves the rows below untouched, so an
+  answered dialog can linger at the composite's bottom. A screen-path WAITING verdict is
+  therefore confirmed against the real pane (`_rendered_pane_rows`); if the pane cannot be
+  read the verdict stands.
+- **Answers to a Claude Code dialog are bound to the rendered pane, not the raw stream.**
+  Claude redraws a waiting dialog about once a second, so its raw stream and
+  `output_generation` keep moving under an unchanged dialog; `answer-options` and `/answer`
+  read and hash the rendered pane for `claude_code` (`_prompt_screen` in `api/main.py`).
 - **`installed: true` only means a binary with that name is on the server's `PATH`.**
   It says nothing about login, version or whether the CLI starts
   (`api/main.py:4214-4217`). `cursor_cli` looks for a binary called `agent`, so any

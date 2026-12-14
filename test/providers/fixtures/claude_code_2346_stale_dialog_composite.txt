@@ -1,0 +1,70 @@
+ │ EOF
+ │ python3 - <<'EOF'
+ │ p='tests/test_task_validator.py'
+ │ s=open(p).read()
+ │ s=s.replace("    MAX_REQUIREMENT_LENGTH,\n    count_words,","    MAX_REQUIREMENT_LENGTH,\n    count_lines,\n    count_words,",1)
+ │ new='''class TestCountLines(unittest.TestCase):
+ │     def test_invalid_inputs(self):
+ │         for value in (None, 0, 1.5, True, b"valid", ["valid"], {}, "",
+ │                       " ", "\\t\\n", " \\u3000 ", " \\t\\r\\n\\n",
+ │                       "a" * 5001, " " * 5001):
+ │             with self.subTest(value=repr(value)[:40]):
+ │                 self.assertIsNone(count_lines(value))
+ │
+ │     def test_original_length_boundary(self):
+ │         # 5000 chars in total: valid single line.
+ │         self.assertEqual(count_lines("a" * 5000), 1)
+ │         self.assertEqual(count_lines(" " + "a" * 4998 + " "), 1)
+ │         # 5001 chars in total: rejected even though trimming would fit.
+ │         self.assertIsNone(count_lines(" " + "a" * 4999 + " "))
+ │         self.assertIsNone(count_lines("a" * 5001))
+ │
+ │     def test_line_counts(self):
+ │         cases = {
+ │             "a": 1,
+ │             "one two": 1,
+ │             "Implement login endpoint": 1,
+ │             "Görev: çözümü doğrula ✅ 日本語": 1,
+ │             "line one\\nline two": 2,
+ │             "a\\nb\\nc": 3,
+ │             "a\\r\\nb\\r\\nc": 3,
+ │             "a\\rb\\rc": 3,
+ │             "first\\nsecond\\n": 2,
+ │         }
+ │         for value, expected in cases.items():
+ │             with self.subTest(value=repr(value)):
+ │                 self.assertEqual(count_lines(value), expected)
+ │
+ │     def test_mixed_whitespace(self):
+ │         cases = {
+ │             "\\nfirst\\n\\n \\t\\nsecond\\r\\n": 2,
+ │             "\\n\\n\\nonly\\n\\n\\n": 1,
+ │             "a\\n\\n\\nb": 2,
+ │             "a\\r\\n\\r\\nb": 2,
+ │             "a\\r\\rb": 2,
+ │             "  a  \\n\\t\\t\\n  b\\t": 2,
+ │             " \\t \\nx\\n \\t ": 1,
+ │             "a\\n\\u3000\\u00a0\\nb": 2,
+ │             "\\tindented\\n    also indented": 2,
+ │         }
+ │         for value, expected in cases.items():
+ │             with self.subTest(value=repr(value)):
+ │                 self.assertEqual(count_lines(value), expected)
+ │
+ │
+ │ if __name__ == "__main__":'''
+ │ s=s.replace('if __name__ == "__main__":',new,1)
+ │ open(p,'w').write(s)
+ │ EOF
+ │ python3 -m unittest discover -s tests; echo EXIT=$?; git diff --stat
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ A variable in this command can't be checked before it runs
+ Rule Bash from project local settings says to ask.
+ /permissions to update rules
+
+ Do you want to proceed?
+ u 1. Yes
+   2. No
+ ↑ 43 more lines
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel

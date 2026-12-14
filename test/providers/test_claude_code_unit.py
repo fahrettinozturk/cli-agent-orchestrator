@@ -4383,3 +4383,111 @@ class TestClaudeCode310PermissionFooterFixtures:
 
         raw_prompt = "\n".join(self._frame(name))
         assert classify_reason("claude_code", raw_prompt) == "claude-code:permission_request"
+
+
+class TestClaudeCode2346PermissionFooterFixture:
+    """A real ``tmux capture-pane -p`` frame from Claude Code 2.1.346: a workflow
+    developer's Bash permission dialog ("Rule Bash from project local settings
+    says to ask"), whose footer reads ``tab to amend · ctrl+x r to report
+    unwanted prompt · esc to cancel``: lowercase and reordered against 2.1.310.
+    Before this footer was matched the frame read COMPLETED, so a workflow run
+    stalled at it with nothing telling the operator a prompt was waiting.
+    """
+
+    FRAME = (
+        (Path(__file__).parent / "fixtures" / "claude_code_2346_bash_permission_prompt.txt")
+        .read_text(encoding="utf-8")
+        .split("\n")
+    )
+
+    @staticmethod
+    def _provider(mock_backend, *, dispatched: bool) -> ClaudeCodeProvider:
+        mock_backend.get_native_status.return_value = None
+        mock_backend.supports_event_inbox.return_value = False
+        mock_backend.get_history.return_value = ""
+        provider = ClaudeCodeProvider("test123", "test-session", "window-0")
+        if dispatched:
+            provider.mark_input_received()
+        return provider
+
+    @pytest.mark.parametrize("dispatched", [False, True])
+    @patch("cli_agent_orchestrator.backends.registry._backend")
+    def test_permission_prompt_is_waiting_user_answer(self, mock_backend, dispatched):
+        provider = self._provider(mock_backend, dispatched=dispatched)
+        assert provider.get_status("\n".join(self.FRAME)) == TerminalStatus.WAITING_USER_ANSWER
+        assert provider.get_status_from_screen(self.FRAME) == TerminalStatus.WAITING_USER_ANSWER
+
+    @patch("cli_agent_orchestrator.backends.registry._backend")
+    def test_prose_mentioning_the_footer_phrases_is_not_waiting(self, mock_backend):
+        prose_frame = [
+            "⏺ In the dialog you can press tab to amend the command, or esc to cancel.",
+            "  The footer reads tab to amend and then esc to cancel.",
+            "────────────────────────────────────────────────────────",
+            "❯ ",
+            "────────────────────────────────────────────────────────",
+            "  ⏸ manual mode on",
+        ]
+        provider = self._provider(mock_backend, dispatched=False)
+        assert provider.get_status("\n".join(prose_frame)) == TerminalStatus.COMPLETED
+        assert provider.get_status_from_screen(prose_frame) == TerminalStatus.COMPLETED
+
+    def test_its_numbered_answers_are_offered_and_none_is_persistent(self):
+        from cli_agent_orchestrator.services.prompt_answer_service import prompt_answer_choices
+
+        assert prompt_answer_choices("claude_code", "\n".join(self.FRAME)) == [
+            {"answer": "1", "label": "Yes", "persistent": False},
+            {"answer": "2", "label": "No", "persistent": False},
+        ]
+
+    def test_handoff_approval_classifies_it_as_a_permission_request(self):
+        from cli_agent_orchestrator.services.agui.handoff_approval import classify_reason
+
+        assert (
+            classify_reason("claude_code", "\n".join(self.FRAME))
+            == "claude-code:permission_request"
+        )
+
+
+class TestClaudeCodeStaleDialogOnCompositedScreen:
+    """Claude Code 2.1.346, live: the StatusMonitor's 400x200 composited screen
+    kept an answered permission dialog in rows below the 220x50 pane after the
+    developer finished, so the terminal read WAITING_USER_ANSWER for good and
+    its workflow step never completed. A screen-path WAITING verdict is now
+    confirmed against the real pane."""
+
+    FIXTURES = Path(__file__).parent / "fixtures"
+    COMPOSITE = (
+        (FIXTURES / "claude_code_2346_stale_dialog_composite.txt")
+        .read_text(encoding="utf-8")
+        .split("\n")
+    )
+    PANE = (FIXTURES / "claude_code_2346_finished_pane.txt").read_text(encoding="utf-8")
+    DIALOG = (FIXTURES / "claude_code_2346_bash_permission_prompt.txt").read_text(encoding="utf-8")
+
+    @staticmethod
+    def _provider(mock_backend) -> ClaudeCodeProvider:
+        mock_backend.get_native_status.return_value = None
+        mock_backend.supports_event_inbox.return_value = False
+        return ClaudeCodeProvider("test123", "test-session", "window-0")
+
+    @patch("cli_agent_orchestrator.backends.registry._backend")
+    def test_finished_pane_overrides_a_stale_composited_dialog(self, mock_backend):
+        provider = self._provider(mock_backend)
+        mock_backend.get_history.return_value = self.PANE
+        assert provider.get_status_from_screen(self.COMPOSITE) == TerminalStatus.COMPLETED
+
+    @patch("cli_agent_orchestrator.backends.registry._backend")
+    def test_a_dialog_still_on_the_pane_stays_waiting(self, mock_backend):
+        provider = self._provider(mock_backend)
+        mock_backend.get_history.return_value = self.DIALOG
+        assert provider.get_status_from_screen(self.COMPOSITE) == TerminalStatus.WAITING_USER_ANSWER
+
+    @pytest.mark.parametrize("pane", ["", None, RuntimeError("tmux gone")])
+    @patch("cli_agent_orchestrator.backends.registry._backend")
+    def test_an_unreadable_pane_never_hides_the_prompt(self, mock_backend, pane):
+        provider = self._provider(mock_backend)
+        if isinstance(pane, Exception):
+            mock_backend.get_history.side_effect = pane
+        else:
+            mock_backend.get_history.return_value = pane
+        assert provider.get_status_from_screen(self.COMPOSITE) == TerminalStatus.WAITING_USER_ANSWER
