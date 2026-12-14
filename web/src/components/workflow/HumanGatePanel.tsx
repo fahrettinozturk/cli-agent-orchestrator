@@ -89,7 +89,17 @@ export function HumanGatePanel({ runId, tier, runEnded, onResume, onPendingChang
 
   if (!isScript || gates.length === 0) return null
   return (
-    <div className="shrink-0 space-y-2 border-b border-gray-800 px-5 py-3" data-testid="human-gates">
+    // While a gate is pending this panel shares the run page's fixed height:
+    // it shrinks to what is left (min-h-0), its plan scrolls inside it and its
+    // decision bar stays in view; on a very short window the panel scrolls.
+    <div
+      className={
+        anyPending
+          ? 'flex min-h-0 shrink flex-col gap-2 overflow-y-auto border-b border-gray-800 px-5 py-3'
+          : 'shrink-0 space-y-2 border-b border-gray-800 px-5 py-3'
+      }
+      data-testid="human-gates"
+    >
       {gates.map(gate =>
         gate.state === 'pending' ? (
           <PendingGate
@@ -177,10 +187,10 @@ function PendingGate({
     <section
       role="alert"
       aria-label={`Approval needed: ${name}`}
-      className="overflow-hidden rounded-lg border-2 border-amber-600/70 bg-amber-950/20"
+      className="flex min-h-[16rem] shrink flex-col overflow-hidden rounded-lg border-2 border-amber-600/70 bg-amber-950/20"
       data-testid="pending-gate"
     >
-      <div className="flex items-start gap-3 border-b border-amber-800/50 bg-amber-950/40 px-4 py-3">
+      <div className="flex shrink-0 items-start gap-3 border-b border-amber-800/50 bg-amber-950/40 px-4 py-3">
         <ShieldCheck size={20} aria-hidden="true" className="mt-0.5 shrink-0 text-amber-300" />
         <div className="min-w-0 flex-1 space-y-1">
           <p className="text-base font-semibold text-amber-100">{name} needs your approval</p>
@@ -218,7 +228,7 @@ function PendingGate({
         </button>
       </div>
 
-      <div className="max-h-[45vh] overflow-auto px-4 py-3">
+      <div className="min-h-[5rem] flex-1 overflow-auto px-4 py-3" data-testid="gate-plan-scroll">
         <div hidden={exact} aria-label={`${name}, formatted`} tabIndex={0}>
           <MarkdownDocument text={gate.content} />
         </div>
@@ -232,7 +242,7 @@ function PendingGate({
         </pre>
       </div>
 
-      <div className="space-y-2 border-t border-amber-800/50 bg-gray-950/80 px-4 py-3" data-testid="gate-decision-bar">
+      <div className="shrink-0 space-y-2 border-t border-amber-800/50 bg-gray-950/80 px-4 py-3" data-testid="gate-decision-bar">
         {!hasKey ? (
           <form
             className="space-y-2"
@@ -340,7 +350,7 @@ function DecidedGate({ gate }: { gate: HumanGate }) {
   const name = gate.title || gate.gate_id
   const approved = gate.state === 'approved'
   return (
-    <details className="rounded-lg border border-gray-800 bg-gray-900/40 px-3 py-2 text-xs">
+    <details className="shrink-0 rounded-lg border border-gray-800 bg-gray-900/40 px-3 py-2 text-xs">
       <summary className={`cursor-pointer select-none ${approved ? 'text-emerald-300' : 'text-red-300'}`}>
         {approved ? <CircleCheck size={12} aria-hidden="true" className="mr-1 inline" /> : <CircleX size={12} aria-hidden="true" className="mr-1 inline" />}
         {name} {approved ? 'approved' : 'rejected'}

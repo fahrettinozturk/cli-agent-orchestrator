@@ -65,6 +65,25 @@ describe('HumanGatePanel', () => {
     expect(within(panel).getByText(/paused here/)).toBeTruthy()
   })
 
+  it('keeps the decision bar outside the plan\'s own scroll region (layout fills the run page)', async () => {
+    vi.spyOn(api, 'listRunGates').mockResolvedValue({ run_id: 'run-1', live: true, gates: [gate({ content: 'line\n'.repeat(400) })] })
+    render(<HumanGatePanel runId="run-1" tier="script" runEnded={false} onResume={null} />)
+    const scroll = await screen.findByTestId('gate-plan-scroll')
+    const bar = screen.getByTestId('gate-decision-bar')
+    // The plan scrolls by itself and grows into the space left; the bar never shrinks.
+    expect(scroll.className).toMatch(/\boverflow-auto\b/)
+    expect(scroll.className).toMatch(/\bflex-1\b/)
+    expect(scroll.className).not.toMatch(/max-h-/)
+    expect(scroll.contains(bar)).toBe(false)
+    expect(bar.className).toMatch(/\bshrink-0\b/)
+    expect(within(bar).getByRole('button', { name: /^Approve$/ })).toBeTruthy()
+    expect(within(bar).getByLabelText('Note (optional)')).toBeTruthy()
+    // While a gate waits, the panel may shrink to the run page's height and scroll as a last resort.
+    const panel = screen.getByTestId('human-gates')
+    expect(panel.className).toMatch(/\bmin-h-0\b/)
+    expect(panel.className).toMatch(/\boverflow-y-auto\b/)
+  })
+
   it('approves with the binding of the gate as shown', async () => {
     const shown = gate()
     vi.spyOn(api, 'listRunGates')
