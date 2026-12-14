@@ -605,6 +605,8 @@ export interface StepInspection {
   terminal_id?: string | null
   reprompted?: number | null
   call_fingerprint?: string | null
+  /** When the step's row last changed state (ISO-8601 UTC); for a running step, when it started. */
+  updated_at?: string | null
   /** The saved final answer, or null when the row has none (an older run, or a step that has not settled). */
   result?: StepResultEnvelope | null
 }
@@ -621,6 +623,12 @@ export interface StepScreen {
   redacted: boolean
   /** ISO-8601 UTC time of the capture. */
   captured_at: string
+  /** The terminal's live status (`waiting_user_answer` while it waits at a prompt); absent from older servers. */
+  status?: string | null
+  /** What an answer to the waiting prompt must quote. */
+  status_generation?: number | null
+  provider?: string | null
+  agent_profile?: string | null
 }
 
 /**
@@ -756,6 +764,33 @@ export const WORKFLOW_RUN_PAGE_MAX = 500
  * done). CONSUMED here, not built. `GET /workflows/runs` returns an array of
  * these; U8 never reimplements the list endpoint.
  */
+/** A waiting prompt's accepted answers (GET /terminals/{id}/answer-options). */
+export interface PromptChoice {
+  /** What POST /answer takes: a menu number (Claude Code) or y / n / p (Codex). */
+  answer: string
+  /** The provider's own wording for it. */
+  label: string
+  /** Allows more than the request on screen (future requests, or another permission mode). */
+  persistent: boolean
+}
+
+export interface PromptOptions {
+  answers: string[]
+  /** Absent from servers before the labelled choices. */
+  choices?: PromptChoice[]
+  prompt_digest?: string
+  server_run_id?: string
+}
+
+/** What a run was started with (GET /workflows/runs/{id}/launch), for "Start from a previous run". */
+export interface RunLaunch {
+  run_id: string
+  workflow_name: string
+  tier: string
+  inputs: Record<string, unknown>
+  working_directory: string | null
+}
+
 export interface RunSummaryRow {
   run_id: string
   workflow_name: string
@@ -1296,7 +1331,7 @@ export const api = {
   sendInput: (id: string, message: string, refuseIfWaiting = false) =>
     fetchJSON<{ success: boolean }>(`/terminals/${id}/input?message=${encodeURIComponent(message)}${refuseIfWaiting ? '&refuse_if_waiting=true' : ''}`, { method: 'POST' }),
   getPromptOptions: (id: string) =>
-    fetchJSON<{ answers: string[]; prompt_digest?: string; server_run_id?: string }>(`/terminals/${encodeURIComponent(id)}/answer-options`),
+    fetchJSON<PromptOptions>(`/terminals/${encodeURIComponent(id)}/answer-options`),
   answerPrompt: (id: string, action: ({ answer: string } | { key: string }) & { prompt_digest?: string; server_run_id?: string }, statusGeneration: number) =>
     fetchJSON<{ success: boolean }>(`/terminals/${encodeURIComponent(id)}/answer`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...action, status_generation: statusGeneration }),
@@ -1603,6 +1638,9 @@ export const api = {
       },
     ),
 
+  // What a run was started with: its exact inputs and working directory.
+  getRunLaunch: (runId: string) =>
+    fetchJSON<RunLaunch>(`/workflows/runs/${encodeURIComponent(runId)}/launch`),
   // A run's retained result (the `cao workflow result` equivalent).
   getWorkflowRunResult: (runId: string) =>
     fetchJSON<WorkflowRunResult>(`/workflows/runs/${encodeURIComponent(runId)}/result`),

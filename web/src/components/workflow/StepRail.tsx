@@ -55,6 +55,8 @@ export interface StepRailProps {
   startedAt: string
   runId: string
   tier: string
+  /** Steps waiting on the human now, with what they wait for (for example "Waiting for permission"). */
+  attention?: Record<string, string>
 }
 
 export function StepRail({
@@ -69,6 +71,7 @@ export function StepRail({
   startedAt,
   runId,
   tier,
+  attention = {},
 }: StepRailProps) {
   const startMs = eventTimeMs(startedAt)
   return (
@@ -91,6 +94,7 @@ export function StepRail({
               onSelect={onSelectStep}
               runEnded={runEnded}
               connector={i < steps.length - 1 || runEnded}
+              attention={attention[step.id]}
             />
           ))}
           {runEnded && (
@@ -130,9 +134,11 @@ interface RailItemProps {
   runEnded: boolean
   /** Draw the line down to the next node. */
   connector: boolean
+  /** What this step waits on the human for, if anything. */
+  attention?: string
 }
 
-function RailItem({ step, selected, onSelect, runEnded, connector }: RailItemProps) {
+function RailItem({ step, selected, onSelect, runEnded, connector, attention }: RailItemProps) {
   const key = flowStateKey(step.state)
   const pending = step.activity === 'pending'
   const view = flowStateView(step.state)
@@ -170,7 +176,16 @@ function RailItem({ step, selected, onSelect, runEnded, connector }: RailItemPro
             </span>
           )}
           <StepDetail step={step} runEnded={runEnded} />
-          <span className="sr-only">, {srState}</span>
+          {attention && (
+            <span
+              className="mt-1.5 inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11.5px] font-semibold text-amber-300 ring-1 ring-amber-500/50"
+              data-testid={`rail-attention-${step.number}`}
+            >
+              <span aria-hidden="true" className="size-1.5 animate-pulse rounded-full bg-amber-400" />
+              {attention}
+            </span>
+          )}
+          <span className="sr-only">, {attention ? `${attention}, ` : ''}{srState}</span>
         </span>
       </button>
     </li>

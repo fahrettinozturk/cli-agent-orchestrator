@@ -16,14 +16,22 @@
 // Decided gates stay listed, one line each, with their content behind a toggle.
 //
 // Deciding needs the human approval key, which agents never hold. A browser gets
-// it by opening the link cao-server prints at startup (`#approval=<key>`); until
-// then the buttons are replaced by a field to paste the key. A refused key is
-// forgotten so the field comes back.
+// it by opening the link cao-server prints at startup (`#approval=<key>`), or the
+// tab `cao-server --open-approval-link` opens by itself; until then the buttons
+// are replaced by those instructions and a field to paste the key. A refused key
+// is forgotten so the field comes back. The key is stored per browser address
+// (origin), so the panel names the address it is shown at.
+//
+// The content is shown as a formatted document (MarkdownDocument: headings,
+// lists, folded code blocks), built from the exact text the decision is bound
+// to; "Exact text" shows that text verbatim. The decision bar stays at the
+// bottom of the panel while the plan scrolls.
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { CircleCheck, CircleX, ShieldCheck } from 'lucide-react'
+import { CircleCheck, CircleX, ShieldCheck, FileText } from 'lucide-react'
 import { api, type HumanGate } from '../../api'
 import { getApprovalKey, setApprovalKey } from '../../auth'
 import { useStore } from '../../store'
+import { MarkdownDocument } from './MarkdownDocument'
 
 /** How often a live run's gates are re-read: the run page's own refresh. */
 export const GATE_REFRESH_MS = 5000
@@ -34,6 +42,8 @@ interface HumanGatePanelProps {
   runEnded: boolean
   /** Resume the run, when its state allows; used after approving a gate of a stopped run. */
   onResume: (() => Promise<void>) | null
+  /** Told whether a gate of this run is pending, whenever that changes. */
+  onPendingChange?: (pending: boolean) => void
 }
 
 function when(iso: string | null): string {
@@ -42,7 +52,7 @@ function when(iso: string | null): string {
   return Number.isNaN(t) ? iso : new Date(t).toLocaleString()
 }
 
-export function HumanGatePanel({ runId, tier, runEnded, onResume }: HumanGatePanelProps) {
+export function HumanGatePanel({ runId, tier, runEnded, onResume, onPendingChange }: HumanGatePanelProps) {
   const showNotice = useStore(s => s.showWorkflowNotice)
   const [gates, setGates] = useState<HumanGate[]>([])
   const [live, setLive] = useState(false)
@@ -73,6 +83,9 @@ export function HumanGatePanel({ runId, tier, runEnded, onResume }: HumanGatePan
     const interval = setInterval(() => void load(), GATE_REFRESH_MS)
     return () => clearInterval(interval)
   }, [isScript, runEnded, load])
+
+  const anyPending = isScript && gates.some(g => g.state === 'pending')
+  useEffect(() => { onPendingChange?.(anyPending) }, [anyPending, onPendingChange])
 
   if (!isScript || gates.length === 0) return null
   return (
@@ -159,121 +172,163 @@ function PendingGate({
     }
   }
 
+  const [exact, setExact] = useState(false)
   return (
     <section
       role="alert"
       aria-label={`Approval needed: ${name}`}
-      className="space-y-2 rounded-lg border border-amber-700/60 bg-amber-950/30 px-3 py-2"
+      className="overflow-hidden rounded-lg border-2 border-amber-600/70 bg-amber-950/20"
+      data-testid="pending-gate"
     >
-      <div className="flex items-start gap-2">
-        <ShieldCheck size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-amber-300" />
-        <div className="min-w-0 flex-1 space-y-0.5">
-          <p className="text-sm font-medium text-amber-200">{name} needs your approval</p>
-          <p className="text-xs text-gray-400">
+      <div className="flex items-start gap-3 border-b border-amber-800/50 bg-amber-950/40 px-4 py-3">
+        <ShieldCheck size={20} aria-hidden="true" className="mt-0.5 shrink-0 text-amber-300" />
+        <div className="min-w-0 flex-1 space-y-1">
+          <p className="text-base font-semibold text-amber-100">{name} needs your approval</p>
+          <p className="text-xs text-gray-300">
             {live
               ? 'The workflow is paused here. Nothing after this point runs until you decide.'
               : 'The run stopped while it waited. Approving resumes it; the steps before this point replay their stored answers.'}
           </p>
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 pt-1 text-xs">
+            <dt className="text-gray-500">Working directory</dt>
+            <dd>
+              <code className="break-all font-mono text-gray-100" data-testid="gate-working-directory">
+                {gate.working_directory ?? "cao-server's working directory"}
+              </code>
+            </dd>
+            {gate.plan_id && (
+              <>
+                <dt className="text-gray-500">Plan id</dt>
+                <dd><code className="break-all font-mono text-gray-400">{gate.plan_id}</code></dd>
+              </>
+            )}
+            <dt className="text-gray-500">Content sha256</dt>
+            <dd><code className="break-all font-mono text-gray-400" title={gate.content_sha256}>{gate.content_sha256.slice(0, 16)}…</code></dd>
+            <dt className="text-gray-500">Asked</dt>
+            <dd className="text-gray-400">{when(gate.requested_at)}</dd>
+          </dl>
         </div>
+        <button
+          type="button"
+          onClick={() => setExact(v => !v)}
+          aria-pressed={exact}
+          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-gray-700 px-2 py-1 text-xs text-gray-300 hover:text-white"
+        >
+          <FileText size={13} aria-hidden="true" /> {exact ? 'Formatted' : 'Exact text'}
+        </button>
       </div>
-      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-xs">
-        <dt className="text-gray-500">Working directory</dt>
-        <dd>
-          <code className="break-all font-mono text-gray-200" data-testid="gate-working-directory">
-            {gate.working_directory ?? "cao-server's working directory"}
-          </code>
-        </dd>
-        {gate.plan_id && (
-          <>
-            <dt className="text-gray-500">Plan id</dt>
-            <dd><code className="break-all font-mono text-gray-400">{gate.plan_id}</code></dd>
-          </>
-        )}
-        <dt className="text-gray-500">Asked</dt>
-        <dd className="text-gray-400">{when(gate.requested_at)}</dd>
-      </dl>
-      <pre
-        tabIndex={0}
-        aria-label={`${name} to review`}
-        className="max-h-[24rem] overflow-auto whitespace-pre-wrap break-words rounded-md border border-gray-800 bg-gray-950 p-3 font-mono text-xs text-gray-200"
-      >
-        {gate.content}
-      </pre>
-      <label className="block">
-        <span className="text-xs text-gray-400">Note (optional)</span>
-        <input
-          value={reason}
-          onChange={e => setReason(e.target.value)}
-          maxLength={2000}
-          placeholder="Why, for the run's record"
-          className="mt-1 w-full rounded-lg border border-gray-700 bg-gray-900 px-2 py-1 text-sm text-gray-200"
-        />
-      </label>
-      <div className="flex flex-wrap items-center gap-2">
+
+      <div className="max-h-[45vh] overflow-auto px-4 py-3">
+        <div hidden={exact} aria-label={`${name}, formatted`} tabIndex={0}>
+          <MarkdownDocument text={gate.content} />
+        </div>
+        <pre
+          hidden={!exact}
+          tabIndex={0}
+          aria-label={`${name} to review`}
+          className="whitespace-pre-wrap break-words rounded-md border border-gray-800 bg-gray-950 p-3 font-mono text-xs text-gray-200"
+        >
+          {gate.content}
+        </pre>
+      </div>
+
+      <div className="space-y-2 border-t border-amber-800/50 bg-gray-950/80 px-4 py-3" data-testid="gate-decision-bar">
         {!hasKey ? (
           <form
-            className="flex w-full flex-wrap items-end gap-2"
+            className="space-y-2"
             onSubmit={e => { e.preventDefault(); saveKey() }}
           >
-            <label className="min-w-[16rem] flex-1">
-              <span className="text-xs text-gray-400">
-                Approval key: open the approval link cao-server printed when it started, or paste the key here.
-                Agents never hold this key, so only you can approve.
-              </span>
-              <input
-                type="password"
-                autoComplete="off"
-                value={keyDraft}
-                onChange={e => setKeyDraft(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-gray-700 bg-gray-900 px-2 py-1 font-mono text-sm text-gray-200"
-              />
-            </label>
-            <button
-              type="submit"
-              disabled={!keyDraft.trim()}
-              className="rounded-lg border border-gray-700 px-3 py-1.5 text-sm text-gray-200 hover:text-white disabled:opacity-50"
-            >
-              Use key
-            </button>
+            <p className="text-sm text-amber-200">This browser is not authorized to approve yet.</p>
+            <ul className="list-disc space-y-0.5 pl-5 text-xs text-gray-400">
+              <li>
+                Start cao-server with <code className="font-mono text-gray-300">--open-approval-link</code>: it opens an
+                authorized tab in your default browser by itself.
+              </li>
+              <li>Or open the approval link cao-server printed when it started, once.</li>
+              <li>
+                Authorization is kept per address. This page is <code className="font-mono text-gray-300">{location.origin}</code>;
+                the link must use the same address (127.0.0.1 and localhost are different).
+              </li>
+            </ul>
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="min-w-[16rem] flex-1">
+                <span className="text-xs text-gray-400">
+                  Approval key (or paste it here). Agents never hold this key, so only you can approve.
+                </span>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={keyDraft}
+                  onChange={e => setKeyDraft(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-gray-700 bg-gray-900 px-2 py-1 font-mono text-sm text-gray-200"
+                />
+              </label>
+              <button
+                type="submit"
+                disabled={!keyDraft.trim()}
+                className="rounded-lg border border-gray-700 px-3 py-1.5 text-sm text-gray-200 hover:text-white disabled:opacity-50"
+              >
+                Use key
+              </button>
+            </div>
           </form>
-        ) : confirmReject ? (
-          <>
-            <span className="text-xs text-red-300">Reject {name}? The workflow stops and implementation does not start.</span>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void decide('reject')}
-              className="rounded-lg bg-red-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-600 disabled:opacity-50"
-            >
-              Confirm reject
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => setConfirmReject(false)}
-              className="rounded-lg border border-gray-700 px-3 py-1.5 text-sm text-gray-300 hover:text-white disabled:opacity-50"
-            >
-              Keep reviewing
-            </button>
-          </>
         ) : (
           <>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void decide('approve')}
-              className="inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-600 disabled:opacity-50"
-            >
-              <CircleCheck size={14} aria-hidden="true" /> {onResume ? 'Approve & resume' : 'Approve'}
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => setConfirmReject(true)}
-              className="inline-flex items-center gap-2 rounded-lg border border-red-800 px-3 py-1.5 text-sm text-red-300 hover:bg-red-950/40 disabled:opacity-50"
-            >
-              <CircleX size={14} aria-hidden="true" /> Reject
-            </button>
+            <label className="block">
+              <span className="text-xs text-gray-400">Note (optional)</span>
+              <input
+                value={reason}
+                onChange={e => setReason(e.target.value)}
+                maxLength={2000}
+                placeholder="Why, for the run's record"
+                className="mt-1 w-full rounded-lg border border-gray-700 bg-gray-900 px-2 py-1 text-sm text-gray-200"
+              />
+            </label>
+            <div className="flex flex-wrap items-center gap-3">
+              {confirmReject ? (
+                <>
+                  <span className="text-sm text-red-300">Reject {name}? The workflow stops and implementation does not start.</span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void decide('reject')}
+                    className="rounded-lg bg-red-700 px-4 py-2 text-sm font-semibold text-white hover:bg-red-600 disabled:opacity-50"
+                  >
+                    Confirm reject
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setConfirmReject(false)}
+                    className="rounded-lg border border-gray-700 px-4 py-2 text-sm text-gray-300 hover:text-white disabled:opacity-50"
+                  >
+                    Keep reviewing
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void decide('approve')}
+                    className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white shadow hover:bg-emerald-500 disabled:opacity-50"
+                  >
+                    <CircleCheck size={16} aria-hidden="true" /> {onResume ? 'Approve & resume' : 'Approve'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setConfirmReject(true)}
+                    className="inline-flex items-center gap-2 rounded-lg border border-red-700 px-5 py-2 text-sm font-semibold text-red-200 hover:bg-red-950/50 disabled:opacity-50"
+                  >
+                    <CircleX size={16} aria-hidden="true" /> Reject
+                  </button>
+                  <span className="text-xs text-gray-500">
+                    Applies to exactly this text and working directory; if the workflow changes it, you are asked again.
+                  </span>
+                </>
+              )}
+            </div>
           </>
         )}
       </div>
@@ -297,9 +352,9 @@ function DecidedGate({ gate }: { gate: HumanGate }) {
       <p className="mt-2 text-gray-500">
         Working directory: <code className="break-all font-mono text-gray-300">{gate.working_directory ?? "cao-server's working directory"}</code>
       </p>
-      <pre className="mt-2 max-h-[16rem] overflow-auto whitespace-pre-wrap break-words rounded-md border border-gray-800 bg-gray-950 p-2 font-mono text-gray-300">
-        {gate.content}
-      </pre>
+      <div className="mt-2 max-h-[24rem] overflow-auto rounded-md border border-gray-800 bg-gray-950 p-3">
+        <MarkdownDocument text={gate.content} />
+      </div>
     </details>
   )
 }

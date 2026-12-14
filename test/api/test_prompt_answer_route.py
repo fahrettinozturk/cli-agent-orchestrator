@@ -632,7 +632,9 @@ def test_historical_codex_modal_is_not_an_active_chip(client):
         service.send_special_key.assert_not_called()
 
 
-def test_real_claude_permission_menu_refuses_number_instead_of_entering_first_row(client):
+def test_real_claude_permission_menu_selects_by_number_key_never_by_paste(client):
+    """A Claude Code menu row is chosen by pressing its number, never by pasting text + Enter
+    (which would confirm whatever row the cursor is on)."""
     output = (
         Path(__file__).resolve().parents[1]
         / "providers/fixtures/claude_code_2332_write_permission_prompt_raw.txt"
@@ -647,9 +649,8 @@ def test_real_claude_permission_menu_refuses_number_instead_of_entering_first_ro
         response = bound_post(
             client, f"/terminals/{TERMINAL_ID}/answer", json={"answer": "3", "status_generation": 7}
         )
-        assert response.status_code == 422
-        assert response.json()["detail"]["kind"] == "unsupported_prompt_answer"
-        service.send_special_key.assert_not_called()
+        assert response.status_code == 200
+        service.send_special_key.assert_called_once_with(TERMINAL_ID, "3")
         service.dispatch_input.assert_not_called()
 
 
@@ -732,7 +733,7 @@ def test_web_chip_labels_equal_server_answer_vocabulary():
     assert web_answers == server_answers
 
 
-@pytest.mark.parametrize("answer", ["3", "no"])
+@pytest.mark.parametrize("answer", ["4", "0", "no", "1 "])
 def test_real_claude_menu_refuses_typed_answer_without_any_send(client, answer):
     output = (
         (
@@ -907,7 +908,8 @@ def test_prompt_keys_are_bound_to_generation(client):
 @pytest.mark.parametrize(
     "answer,provider,output",
     [
-        ("3", "claude_code", "❯ 1. Yes\n  2. Yes, and remember\n  3. No"),
+        ("4", "claude_code", "❯ 1. Yes\n  2. Yes, and remember\n  3. No"),
+        ("1", "claude_code", "Plain prose mentioning 1. Yes and 2. No"),
         ("typed answer", "hermes", "Hermes needs your input\n1. One\n2. Other (type your answer)"),
         (
             "o",
@@ -1065,3 +1067,197 @@ def test_answers_to_different_terminals_do_not_wait_for_each_other(client):
             finally:
                 release_first.set()
             assert first.result(timeout=5).status_code == 200
+
+
+# ── Labelled choices (the workflow screen's permission panel) ─────────────────────────────
+
+
+def _fixture(name: str) -> str:
+    return (Path(__file__).resolve().parents[1] / "providers/fixtures" / name).read_text(
+        encoding="utf-8"
+    )
+
+
+def test_claude_choices_are_the_menu_rows_with_persistent_ones_marked():
+    from cli_agent_orchestrator.services.prompt_answer_service import prompt_answer_choices
+
+    choices = prompt_answer_choices(
+        "claude_code", _fixture("claude_code_310_bash_permission_prompt.txt")
+    )
+    assert [c["answer"] for c in choices] == ["1", "2", "3", "4"]
+    assert choices[0] == {"answer": "1", "label": "Yes", "persistent": False}
+    assert choices[1]["label"].startswith("Yes, and always allow access to")
+    assert choices[1]["persistent"] is True
+    assert "auto mode" in choices[2]["label"] and choices[2]["persistent"] is True
+    assert choices[3] == {"answer": "4", "label": "No", "persistent": False}
+
+
+def test_claude_write_menu_marks_accept_edits_as_persistent():
+    from cli_agent_orchestrator.services.prompt_answer_service import prompt_answer_choices
+
+    choices = prompt_answer_choices(
+        "claude_code", _fixture("claude_code_2332_write_permission_prompt_raw.txt")
+    )
+    assert [(c["answer"], c["persistent"]) for c in choices] == [
+        ("1", False),
+        ("2", True),
+        ("3", False),
+    ]
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    [
+        # The raw stream the server reads (cursor moves, not spaces, between words;
+        # a blank line between the menu rows once escapes are stripped).
+        "claude_code_2346_bash_permission_prompt_raw.txt",
+        # The same dialog as tmux renders it.
+        "claude_code_2346_bash_permission_prompt.txt",
+    ],
+)
+def test_claude_2346_bash_menu_offers_yes_and_no_from_raw_stream_and_screen(fixture):
+    """Claude Code 2.1.346 live capture: before blank rows were skipped, the raw
+    stream offered no choices, so the run page showed a waiting prompt with no
+    answers and a workflow run stalled at it."""
+    from cli_agent_orchestrator.services.prompt_answer_service import prompt_answer_choices
+
+    assert prompt_answer_choices("claude_code", _fixture(fixture)) == [
+        {"answer": "1", "label": "Yes", "persistent": False},
+        {"answer": "2", "label": "No", "persistent": False},
+    ]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "1. Yes\n2. No",  # no cursor row: prose, not a live menu
+        "❯ 2. Yes\n  3. No",  # not numbered from 1
+        "❯ 1. Yes",  # a single row is not a choice
+        "❯ 1. Yes\n  3. No",  # a gap: a number would not select the row shown with it
+    ],
+)
+def test_claude_choices_fail_closed_on_anything_but_a_live_numbered_menu(output):
+    from cli_agent_orchestrator.services.prompt_answer_service import prompt_answer_choices
+
+    assert prompt_answer_choices("claude_code", output) == []
+
+
+def test_codex_choices_carry_the_modal_labels():
+    from cli_agent_orchestrator.services.prompt_answer_service import prompt_answer_choices
+
+    choices = prompt_answer_choices("codex", _fixture("codex_approval_modal_raw.txt"))
+    answers = [c["answer"] for c in choices]
+    assert answers[:2] == ["y", "n"]
+    labels = {c["answer"]: c["label"] for c in choices}
+    assert "(y)" in labels["y"] and "(esc)" in labels["n"]
+    assert all(c["persistent"] == (c["answer"] == "p") for c in choices)
+
+
+def test_answer_options_route_returns_choices_with_the_binding(client):
+    with patch("cli_agent_orchestrator.api.main.terminal_service") as service:
+        service.get_terminal.return_value = {
+            "status": "waiting_user_answer",
+            "provider": "claude_code",
+            "status_generation": 7,
+        }
+        service.get_output.return_value = (
+            "Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel · Tab to amend"
+        )
+        body = client.get(f"/terminals/{TERMINAL_ID}/answer-options").json()
+        assert body["answers"] == []
+        assert [c["answer"] for c in body["choices"]] == ["1", "2"]
+        assert body["prompt_digest"] and body["server_run_id"]
+
+
+def _claude_waiting(service, *, output_generation):
+    service.get_terminal.return_value = {
+        "status": "waiting_user_answer",
+        "provider": "claude_code",
+        "status_generation": 19,
+        "output_generation": output_generation,
+    }
+
+
+def test_claude_answer_survives_redraws_of_the_same_dialog(client):
+    """Claude Code 2.1.346 redraws a waiting dialog about once a second: its raw
+    stream and output_generation keep moving while the rendered pane does not.
+    Bound to the raw stream every click was refused as "prompt has changed";
+    bound to the rendered pane the same dialog is answered once."""
+    rendered = _fixture("claude_code_2346_bash_permission_prompt.txt")
+    with patch("cli_agent_orchestrator.api.main.terminal_service") as service:
+        _claude_waiting(service, output_generation=82)
+        service.get_rendered_output_context.return_value = rendered
+        service.get_output.return_value = "partial redraw \x1b[4A"
+        options = client.get(f"/terminals/{TERMINAL_ID}/answer-options").json()
+        assert [c["label"] for c in options["choices"]] == ["Yes", "No"]
+
+        # Redraws since the options were read: raw stream and counter moved on.
+        _claude_waiting(service, output_generation=87)
+        service.get_output.return_value = "another partial redraw"
+        response = client.post(
+            f"/terminals/{TERMINAL_ID}/answer",
+            json={
+                "answer": "1",
+                "status_generation": 19,
+                "prompt_digest": options["prompt_digest"],
+                "server_run_id": options["server_run_id"],
+            },
+        )
+        assert response.status_code == 200, response.text
+        service.send_special_key.assert_called_once_with(TERMINAL_ID, "1")
+
+        again = client.post(
+            f"/terminals/{TERMINAL_ID}/answer",
+            json={
+                "answer": "1",
+                "status_generation": 19,
+                "prompt_digest": options["prompt_digest"],
+                "server_run_id": options["server_run_id"],
+            },
+        )
+        assert again.status_code == 409
+        assert service.send_special_key.call_count == 1
+
+
+def test_claude_answer_is_refused_when_the_rendered_dialog_changed(client):
+    rendered = _fixture("claude_code_2346_bash_permission_prompt.txt")
+    with patch("cli_agent_orchestrator.api.main.terminal_service") as service:
+        _claude_waiting(service, output_generation=82)
+        service.get_rendered_output_context.return_value = rendered
+        options = client.get(f"/terminals/{TERMINAL_ID}/answer-options").json()
+
+        # A different command is now on screen under the same status generation.
+        service.get_rendered_output_context.return_value = rendered.replace(
+            "cat task_validator.py", "rm -rf build"
+        )
+        response = client.post(
+            f"/terminals/{TERMINAL_ID}/answer",
+            json={
+                "answer": "1",
+                "status_generation": 19,
+                "prompt_digest": options["prompt_digest"],
+                "server_run_id": options["server_run_id"],
+            },
+        )
+        assert response.status_code == 409
+        service.send_special_key.assert_not_called()
+        service.dispatch_input.assert_not_called()
+
+
+def test_codex_digest_still_binds_the_output_generation(client):
+    with patch("cli_agent_orchestrator.api.main.terminal_service") as service:
+        service.get_terminal.return_value = {
+            "status": "waiting_user_answer",
+            "provider": "codex",
+            "status_generation": 4,
+            "output_generation": 10,
+        }
+        service.get_output.return_value = "Allow command? (y) yes  (n) no  (p) always"
+        first = client.get(f"/terminals/{TERMINAL_ID}/answer-options").json()["prompt_digest"]
+        service.get_terminal.return_value = {
+            **service.get_terminal.return_value,
+            "output_generation": 11,
+        }
+        second = client.get(f"/terminals/{TERMINAL_ID}/answer-options").json()["prompt_digest"]
+        assert first != second
+        service.get_rendered_output_context.assert_not_called()

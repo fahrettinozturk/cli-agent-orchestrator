@@ -8,6 +8,13 @@
 // the steps' outputs; any string field that names a report (a `report*` key, or a
 // value ending in .md) is lifted out and shown first.
 //
+// The report is shown readable: a development workflow's report as
+// DevelopmentReport (status, summary, changed files, developer and independent
+// test results, reviewer findings per correction cycle, blockers, next steps),
+// any other object as a key / value tree. The original JSON stays under
+// "Original JSON", and "Copy report" copies it (Markdown for a development
+// report).
+//
 // It also shows the last answer from the run's inspection: the last step in run
 // order that has one, with the same rules as the step panel's Output tab
 // (StepOutput). A halted run usually ends on a skipped step, which has none.
@@ -16,6 +23,7 @@ import { useEffect, useState } from 'react'
 import { ChevronDown, ChevronRight, FileText } from 'lucide-react'
 import { api, WorkflowRunResult, type StepInspection } from '../../api'
 import { StepOutput } from './StepOutput'
+import { CopyReportButton, DevelopmentReport, StructuredValue, developmentReportMarkdown, isDevelopmentReport } from './DevelopmentReport'
 
 /** Report-like string fields across all step outputs, de-duplicated, in step order. */
 export function findReportPaths(result: WorkflowRunResult): string[] {
@@ -83,24 +91,42 @@ export function RunResultPanel({ runId, terminal, state, lastStep }: RunResultPa
               <FileText size={13} aria-hidden="true" /> Report: <code className="break-all font-mono">{path}</code>
             </p>
           ))}
-          {result.output !== undefined && result.output !== null && (
-            <div data-testid="run-report">
-              <p className="text-gray-400">
-                Run report
-                {result.output_partial ? (
-                  <span className="ml-1.5 rounded bg-amber-900/40 px-1.5 py-0.5 text-amber-300">
-                    partial: the run did not complete
-                  </span>
+          {result.output !== undefined && result.output !== null && (() => {
+            const raw = typeof result.output === 'string' ? result.output : JSON.stringify(result.output, null, 2)
+            const dev = isDevelopmentReport(result.output)
+            return (
+              <div data-testid="run-report" className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-gray-400">
+                    Run report
+                    {result.output_partial && !dev ? (
+                      <span className="ml-1.5 rounded bg-amber-900/40 px-1.5 py-0.5 text-amber-300">
+                        partial: the run did not complete
+                      </span>
+                    ) : null}
+                  </p>
+                  <span className="ml-auto" />
+                  <CopyReportButton text={dev ? developmentReportMarkdown(result.output as Record<string, unknown>, !!result.output_partial) : raw} />
+                </div>
+                {dev ? (
+                  <DevelopmentReport report={result.output as Record<string, any>} partial={!!result.output_partial} />
+                ) : typeof result.output === 'object' ? (
+                  <div className="rounded bg-gray-950/60 p-2 text-xs" data-testid="structured-report">
+                    <StructuredValue value={result.output} />
+                  </div>
                 ) : null}
-              </p>
-              <pre
-                aria-label="Run report"
-                className="mt-1 max-h-[32rem] overflow-auto whitespace-pre-wrap break-words rounded bg-gray-950 p-2 font-mono text-[11px] text-gray-200"
-              >
-                {typeof result.output === 'string' ? result.output : JSON.stringify(result.output, null, 2)}
-              </pre>
-            </div>
-          )}
+                <details open={typeof result.output === 'string' ? true : undefined}>
+                  <summary className="cursor-pointer select-none text-gray-400 hover:text-gray-200">Original JSON</summary>
+                  <pre
+                    aria-label="Run report"
+                    className="mt-1 max-h-[32rem] overflow-auto whitespace-pre-wrap break-words rounded bg-gray-950 p-2 font-mono text-[11px] text-gray-200"
+                  >
+                    {raw}
+                  </pre>
+                </details>
+              </div>
+            )
+          })()}
           {(result.warnings ?? []).map(w => <p key={w} className="text-amber-300">{w}</p>)}
           {outputs.length > 0 && (
             <div>

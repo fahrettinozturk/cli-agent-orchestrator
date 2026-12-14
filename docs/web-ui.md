@@ -245,22 +245,42 @@ changing it clears a pending Approve & run. The form keeps the directory, like
 its inputs and run id, when you reload the page. A YAML workflow has no Working
 directory field, because YAML runs do not use one.
 
+The Workflows tab is meant to carry a whole development run. Its run form gives
+writing inputs such as `requirement` a large text area that keeps line breaks
+and Markdown, offers a Project picker (saved and recently used directories)
+that fills the working directory and `target_repo` together, can start from a
+previous run's exact inputs, and keeps optional inputs and the run id under
+Advanced settings. While a run is live, the run page says what it is doing or
+waiting for: Running, Waiting for your approval, or Waiting for permission. It
+shows each running step's elapsed time and latest agent activity. When an agent
+(Claude Code or Codex) stops at a permission prompt, the prompt appears on the
+run page with the agent's own answers as buttons; a choice that allows more
+than the one request asks for a second click, and an interactive terminal is
+there for anything else. Nothing is answered without a click.
+
 A Python run can pause at a human approval gate (`await_approval` in its
 script), for example after its architect writes a plan. The run page then shows
-the gate under the run bar: what to approve, the run's working directory and its
-plan id, with Approve and Reject. Reject asks once more, then stops the run;
+the gate under the run bar: what to approve, formatted as a document (with
+"Exact text" for the verbatim content the decision is bound to), the run's
+working directory and its plan id, with Approve and Reject. Reject asks once more, then stops the run;
 no further step of it starts. If the content changed while you were reading,
 the decision is refused and the new version is shown. A run that stopped while
 it waited offers Approve & resume. Decided gates stay listed as one line.
-Approving needs the human approval key: open the link `cao-server` prints when
-it starts (`http://127.0.0.1:9889/#approval=…`) once in your browser, or paste
-the key into the field the gate shows instead of its buttons. A refused key is
+Approving needs the human approval key: start `cao-server --open-approval-link`
+to have it open an authorized tab in your default browser, or open the link
+`cao-server` prints when it starts (`http://127.0.0.1:9889/#approval=…`) once in
+your browser, or paste the key into the field the gate shows instead of its
+buttons. Use the same address the link uses: 127.0.0.1 and localhost are
+authorized separately. A refused key is
 forgotten and the field comes back.
 
 A finished run's Result panel shows the script's final report (its last
 `emit_output`) in full as the Run report, whether the run completed, failed,
 was rejected or was cancelled. A report from a run that did not complete is
-marked partial.
+marked partial. A development report is shown readable (status, problem and
+warnings, summary, changed files, developer and independent test results,
+reviewer findings per correction cycle, blockers and next steps), with the
+original JSON under a toggle and a Copy report button.
 
 The run page fills the window below the tab row. The Workflows button at its top
 left goes back to the home view. Next to it are the workflow's name and the run's

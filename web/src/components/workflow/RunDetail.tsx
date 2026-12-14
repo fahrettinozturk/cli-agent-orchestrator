@@ -26,8 +26,14 @@
 // turns Follow off; turning it on picks the running step again. A run that has
 // ended opens on the step that failed, else on its last step with an answer.
 //
-// The run page reads terminals only through the read-only screen and
-// transcript routes; it never opens a terminal WebSocket.
+// - RunNowPanel, under the bar while the run is live: Running, Waiting for
+//   your approval or Waiting for permission, each running step's elapsed time
+//   and latest agent activity, and a waiting agent's prompt with its answers.
+//   Steps that wait on the human are marked in the rail too.
+//
+// The run page reads terminals through the read-only screen and transcript
+// routes. Only "Open interactive terminal" on a waiting prompt opens a terminal
+// WebSocket, and only when clicked.
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Flag, ShieldCheck } from 'lucide-react'
@@ -42,6 +48,7 @@ import { RunArtifacts } from './RunArtifacts'
 import { RunComparison } from './RunComparison'
 import { RunResultPanel } from './RunResultPanel'
 import { HumanGatePanel } from './HumanGatePanel'
+import { RunNowPanel, type WatchedStep } from './RunNowPanel'
 import { runFlowSteps, runStepStates, flowStateKey, flowStateView } from './WorkflowFlow'
 import { eventTimeMs, latestStepStarts, stepActivity, stepTerminalId, formatDuration } from './runView'
 import {
@@ -238,6 +245,24 @@ export function RunDetail({ run, allRuns }: RunDetailProps) {
     else if (current) setPick({ runId: run.run_id, pick: current })
   }
 
+  // ── What needs the human now ────────────────────────────────────────────
+  const [gatePending, setGatePending] = useState(false)
+  const [attention, setAttention] = useState<Record<string, string>>({})
+  useEffect(() => { setGatePending(false); setAttention({}) }, [run.run_id])
+  const watched: WatchedStep[] = useMemo(
+    () => (isTerminal ? [] : rail.filter(s => s.activity === 'running').map(s => {
+      const updated = s.inspection?.updated_at ? eventTimeMs(s.inspection.updated_at) : null
+      return {
+        id: s.id,
+        terminalId: stepTerminalId(events, s.id, s.inspection?.terminal_id, s.activity),
+        agent: s.agent,
+        provider: s.provider,
+        since: s.since ?? updated,
+      }
+    })),
+    [rail, events, isTerminal],
+  )
+
   const currentStep = current?.kind === 'step' ? rail.find(s => s.id === current.id) ?? null : null
   const terminalId = currentStep
     ? stepTerminalId(events, currentStep.id, currentStep.inspection?.terminal_id, currentStep.activity)
@@ -299,11 +324,21 @@ export function RunDetail({ run, allRuns }: RunDetailProps) {
         onCompare={() => setSlide('compare')}
       />
 
+      <RunNowPanel
+        runId={run.run_id}
+        runEnded={isTerminal}
+        runState={effectiveState}
+        gatePending={gatePending}
+        steps={watched}
+        onAttention={setAttention}
+      />
+
       <HumanGatePanel
         runId={run.run_id}
         tier={run.tier}
         runEnded={isTerminal}
         onResume={effectiveState === 'failed' || effectiveState === 'cancelled' ? resume : null}
+        onPendingChange={setGatePending}
       />
 
       {(resumePlanId || run.state === 'failed') && (
@@ -345,6 +380,7 @@ export function RunDetail({ run, allRuns }: RunDetailProps) {
           startedAt={run.started_at}
           runId={run.run_id}
           tier={run.tier}
+          attention={attention}
         />
         <section aria-label="Console" className="flex min-h-0 min-w-0 flex-col">
           <div className="flex min-h-0 flex-1 flex-col px-5 pb-4 pt-4">

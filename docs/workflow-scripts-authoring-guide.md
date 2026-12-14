@@ -148,7 +148,11 @@ Open this link once to approve workflow plans from this browser (keep it private
 
 Opening that link once stores the key in the browser's local storage and
 removes it from the address bar; the gate panel can also take the key pasted
-in. The key is in no environment variable, so the tmux forwarding that gives
+in. Started with `cao-server --open-approval-link`, the server opens that link
+in this machine's default browser itself once it answers, so nobody copies the
+key out of a terminal. It does so only on a loopback host (127.0.0.1,
+localhost, ::1), and never prints or logs the key for it. The key is stored per
+browser address: a link for `127.0.0.1` does not authorize `localhost`. The key is in no environment variable, so the tmux forwarding that gives
 agents `CAO_*` variables (and with them `CAO_AUTH_LOCAL_TOKEN`, which carries
 `cao:admin`) does not carry it, and the script's constructed environment does
 not either. An agent or script that calls `:decide` with any token it holds is

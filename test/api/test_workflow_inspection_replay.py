@@ -234,3 +234,11 @@ def test_events_are_journal_authoritative_after_registry_cleared(client):
     workflow_service.run_registry.clear()
     body = client.get("/workflows/runs/r1/events").json()
     assert [e["seq"] for e in body["events"]] == [1, 2, 3]
+
+
+def test_inspect_reports_when_each_step_last_changed_state(client):
+    """``updated_at``: the web UI's elapsed time for a running script step (no step events)."""
+    _seed_run("r-upd", step_state="running")
+    body = client.get("/workflows/runs/r-upd").json()
+    step = next(s for s in body["steps"] if s["id"] == "s1")
+    assert step["updated_at"] == "2026-07-27T00:00:01Z"

@@ -29,10 +29,30 @@
 //
 // A YAML workflow (source_path ends in .yaml or .yml) also offers Edit, which
 // opens the workflow builder, and Delete, which asks for the exact name first.
+//
+// Writing inputs such as a requirement get a large, resizable text area that
+// keeps line breaks, indentation and Markdown exactly as typed. A Python
+// workflow's form starts with a project picker (saved and recently used
+// directories, kept in this browser): picking one fills the working directory
+// and the repository input (target_repo and the like) with the same path.
+// "Start from a previous run" copies a run's exact inputs and working directory
+// into the form to reuse or edit. Optional inputs and the run id sit under
+// Advanced settings, which opens by itself when one of them has a value.
 
 import { useEffect, useRef, useState } from 'react'
-import { Play, Plus, X, Loader2, ChevronDown, ChevronRight, ShieldCheck, ListChecks, FileCode, Pencil } from 'lucide-react'
-import { api, WorkflowDefRow, WorkflowSpec, WorkflowValidation } from '../../api'
+import { Play, Plus, X, Loader2, ChevronDown, ChevronRight, ShieldCheck, ListChecks, FileCode, Pencil, Bookmark, Trash2 } from 'lucide-react'
+import { api, WorkflowDefRow, WorkflowSpec, WorkflowValidation, type RunSummaryRow } from '../../api'
+import {
+  inputValueText,
+  isLongTextInput,
+  isProjectInput,
+  loadRecentProjects,
+  loadSavedProjects,
+  projectName,
+  rememberRecentProject,
+  removeProject,
+  saveProject,
+} from './projects'
 import { useStore } from '../../store'
 import { DeleteWorkflowButton } from './DeleteWorkflowButton'
 import { WorkflowSpecViewer } from './WorkflowSpecViewer'
@@ -116,6 +136,8 @@ export interface WorkflowLauncherProps {
    * has it, so the launcher knows at once whether it is a Python workflow.
    */
   def?: WorkflowDefRow | null
+  /** This workflow's recent runs, newest first, offered under "Start from a previous run". */
+  recentRuns?: RunSummaryRow[]
 }
 
 interface PendingApproval {
@@ -174,7 +196,7 @@ function saveLauncherDraft(d: LauncherDraft) {
   } catch { /* storage denied or full — the draft is a convenience */ }
 }
 
-export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, embedded = false, def = null }: WorkflowLauncherProps = {}) {
+export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, embedded = false, def = null, recentRuns = [] }: WorkflowLauncherProps = {}) {
   const startWorkflowRun = useStore(s => s.startWorkflowRun)
   const showNotice = useStore(s => s.showWorkflowNotice)
 
@@ -199,6 +221,9 @@ export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, em
   const [workingDirectory, setWorkingDirectory] = useState(draft?.workingDirectory ?? '')
   // The server's refusal of the directory last submitted; cleared on any edit.
   const [dirServerError, setDirServerError] = useState<string | null>(null)
+  const [savedProjects, setSavedProjects] = useState(loadSavedProjects)
+  const [recentProjects, setRecentProjects] = useState(loadRecentProjects)
+  const [reusing, setReusing] = useState(false)
 
   // A name chosen outside the launcher selects that workflow, with fresh rows.
   useEffect(() => {
@@ -342,6 +367,46 @@ export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, em
     pristine.current = false
     setInputs(fn)
   }
+
+  // The project's directory, in the working directory and in every repository
+  // input that is empty or still names the previous directory (so a value the
+  // user typed for another path is kept).
+  const changeWorkingDirectory = (next: string, force = false) => {
+    const previous = workingDirectory.trim()
+    setWorkingDirectory(next)
+    setDirServerError(null)
+    if (inputs.some(r => isProjectInput(r.key) && (force || !r.value.trim() || r.value.trim() === previous))) {
+      edited(rows => rows.map(r =>
+        isProjectInput(r.key) && (force || !r.value.trim() || r.value.trim() === previous) ? { ...r, value: next.trim() } : r))
+    }
+  }
+
+  // Copy a previous run's exact inputs and working directory into the form.
+  const reuseRun = async (fromRunId: string) => {
+    if (!fromRunId || reusing) return
+    setReusing(true)
+    try {
+      const launch = await api.getRunLaunch(fromRunId)
+      const values = launch.inputs ?? {}
+      edited(rows => {
+        const known = rows.filter(r => r.key.trim())
+        const merged = known.map(r => (r.key in values ? { ...r, value: inputValueText(values[r.key]) } : r))
+        const extra = Object.keys(values)
+          .filter(k => !known.some(r => r.key === k))
+          .map(k => ({ key: k, value: inputValueText(values[k]) }))
+        const next = [...merged, ...extra]
+        return next.length ? next : EMPTY_ROWS
+      })
+      setRunId('')
+      setWorkingDirectory(launch.working_directory ?? '')
+      setDirServerError(null)
+      showNotice({ type: 'info', message: `Copied the inputs of run ${fromRunId}. Edit them, then run.` })
+    } catch (e: any) {
+      showNotice({ type: 'error', message: e?.detail || e?.message || 'Could not read that run' })
+    } finally {
+      setReusing(false)
+    }
+  }
   const setRow = (i: number, patch: Partial<InputRow>) =>
     edited(rows => rows.map((r, j) => (j === i ? { ...r, ...patch } : r)))
   const addRow = () => edited(rows => [...rows, { key: '', value: '' }])
@@ -364,6 +429,7 @@ export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, em
   const run = async () => {
     const submitted = currentDraft
     setDirServerError(null)
+    if (dirToSend) setRecentProjects(rememberRecentProject(dirToSend))
     const outcome = await startWorkflowRun(selected, buildPayload(), runId.trim() || undefined, dirToSend || undefined)
     // The form changed while the request was in flight, for example to another
     // directory. The answer is about the draft that was sent, not the one shown,
@@ -411,6 +477,94 @@ export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, em
     } finally {
       setSubmitting(false)
     }
+  }
+
+  // ── Form layout ───────────────────────────────────────────────────────────
+  // An optional declared input that is neither writing nor the project's path
+  // goes under Advanced settings. Undeclared rows (typed in by hand) stay in view.
+  const isAdvancedRow = (row: InputRow) =>
+    row.required === false && !isLongTextInput(row.key, row.value) && !isProjectInput(row.key)
+  const advancedRows = inputs.map((row, i) => [row, i] as const).filter(([row]) => isAdvancedRow(row))
+  const advancedHasValue = !!runId || advancedRows.some(([row]) => row.value.trim() !== '')
+  const projectInputKeys = inputs.filter(r => isProjectInput(r.key)).map(r => r.key.trim())
+  const recentOnly = recentProjects.filter(path => !savedProjects.some(p => p.path === path))
+  const projectChoices = [...savedProjects, ...recentOnly.map(path => ({ path, name: projectName(path) }))]
+  const currentSaved = savedProjects.find(p => p.path === dirToSend)
+
+  const renderRow = (row: InputRow, i: number) => {
+    const long = row.type !== 'bool' && row.type !== 'int' && isLongTextInput(row.key, row.value)
+    const placeholder = row.required ? `value (required${row.type ? `, ${row.type}` : ''})` : row.type ? `value (${row.type})` : 'value'
+    const nameField = (
+      <input
+        aria-label={`Input ${i + 1} name`}
+        value={row.key}
+        onChange={e => setRow(i, { key: e.target.value })}
+        placeholder="name"
+        className={`${long ? 'w-48' : 'w-28'} shrink-0 rounded-lg border border-gray-700 bg-gray-900 px-2 py-1 text-sm text-gray-200 font-mono`}
+      />
+    )
+    const removeButton = (
+      <button
+        type="button"
+        onClick={() => removeRow(i)}
+        aria-label={`Remove input ${i + 1}`}
+        className="shrink-0 p-1 text-gray-500 hover:text-red-400"
+      >
+        <X size={14} aria-hidden="true" />
+      </button>
+    )
+    return (
+      <div key={i}>
+        {long ? (
+          <div className="space-y-1">
+            <div className="flex items-center gap-1.5">
+              {nameField}
+              <span className="flex-1 text-xs text-gray-500">{row.required ? 'required · ' : ''}line breaks and Markdown are kept as typed</span>
+              {removeButton}
+            </div>
+            <textarea
+              aria-label={`Input ${i + 1} value`}
+              value={row.value}
+              onChange={e => setRow(i, { value: e.target.value })}
+              placeholder={row.key ? `Describe the ${row.key.replace(/_/g, ' ')}…` : placeholder}
+              rows={10}
+              spellCheck
+              className="block min-h-[10rem] w-full resize-y rounded-lg border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm leading-relaxed text-gray-100"
+            />
+          </div>
+        ) : (
+          <div className="flex items-center gap-1.5">
+            {nameField}
+            {row.type === 'bool' ? (
+              <label className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-sm text-gray-300">
+                <input
+                  type="checkbox"
+                  aria-label={`Input ${i + 1} value`}
+                  checked={row.value.trim().toLowerCase() === 'true'}
+                  onChange={e => setRow(i, { value: e.target.checked ? 'true' : 'false' })}
+                />
+                <span className="text-xs text-gray-500">{row.required ? 'bool, required' : 'bool'}</span>
+              </label>
+            ) : (
+              <input
+                aria-label={`Input ${i + 1} value`}
+                aria-invalid={!!coerced[i].error}
+                inputMode={row.type === 'int' ? 'numeric' : undefined}
+                value={row.value}
+                onChange={e => setRow(i, { value: e.target.value })}
+                placeholder={placeholder}
+                spellCheck={isProjectInput(row.key) ? false : undefined}
+                className={`min-w-0 flex-1 rounded-lg border bg-gray-900 px-2 py-1 text-sm text-gray-200 ${isProjectInput(row.key) ? 'font-mono' : ''} ${coerced[i].error ? 'border-red-700' : 'border-gray-700'}`}
+              />
+            )}
+            {removeButton}
+          </div>
+        )}
+        {coerced[i].error && (
+          <p className="mt-0.5 text-xs text-red-400" role="alert">{row.key}: {coerced[i].error}</p>
+        )}
+      </div>
+    )
   }
 
   return (
@@ -468,6 +622,104 @@ export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, em
                 </div>
               )}
 
+              {embedded && recentRuns.length > 0 && (
+                <label className="block">
+                  <span className="text-xs text-gray-400">Start from a previous run</span>
+                  <select
+                    aria-label="Start from a previous run"
+                    value=""
+                    disabled={reusing}
+                    onChange={e => void reuseRun(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-gray-700 bg-gray-900 py-1.5 pl-2 pr-8 text-sm text-gray-200"
+                  >
+                    <option value="">{reusing ? 'Copying…' : 'Copy the inputs of a recent run…'}</option>
+                    {recentRuns.slice(0, 15).map(r => (
+                      <option key={r.run_id} value={r.run_id}>
+                        {r.run_id} · {r.state} · {new Date(r.started_at).toLocaleString()}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              {dirUnresolved && (
+                <p className="text-xs text-gray-500" role="status">
+                  Checking whether this workflow takes a working directory…
+                </p>
+              )}
+
+              {dirApplies && (
+                <div className="space-y-2" data-testid="project-section">
+                  {embedded && (
+                    <div className="flex items-end gap-2">
+                      <label className="min-w-0 flex-1">
+                        <span className="text-xs text-gray-400">Project</span>
+                        <select
+                          aria-label="Project"
+                          value={projectChoices.some(p => p.path === dirToSend) ? dirToSend : ''}
+                          onChange={e => { if (e.target.value) changeWorkingDirectory(e.target.value, true) }}
+                          className="mt-1 w-full rounded-lg border border-gray-700 bg-gray-900 py-1.5 pl-2 pr-8 text-sm text-gray-200"
+                        >
+                          <option value="">{projectChoices.length ? 'Choose a project…' : 'No saved or recent projects yet'}</option>
+                          {savedProjects.length > 0 && (
+                            <optgroup label="Saved projects">
+                              {savedProjects.map(p => <option key={`s:${p.path}`} value={p.path}>{p.name} — {p.path}</option>)}
+                            </optgroup>
+                          )}
+                          {recentOnly.length > 0 && (
+                            <optgroup label="Recently used">
+                              {recentOnly.map(path => <option key={`r:${path}`} value={path}>{projectName(path)} — {path}</option>)}
+                            </optgroup>
+                          )}
+                        </select>
+                      </label>
+                      {currentSaved ? (
+                        <button
+                          type="button"
+                          onClick={() => setSavedProjects(removeProject(dirToSend))}
+                          aria-label={`Remove saved project ${currentSaved.name}`}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-gray-700 px-2 py-1.5 text-xs text-gray-300 hover:text-red-300"
+                        >
+                          <Trash2 size={13} aria-hidden="true" /> Remove
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setSavedProjects(saveProject(dirToSend))}
+                          disabled={!dirToSend || !!dirError}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-gray-700 px-2 py-1.5 text-xs text-gray-300 hover:text-white disabled:opacity-50"
+                        >
+                          <Bookmark size={13} aria-hidden="true" /> Save project
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  <label className="block">
+                    <span className="text-xs text-gray-400">Working directory {embedded ? '' : '(optional)'}</span>
+                    <input
+                      aria-label="Working directory"
+                      aria-invalid={!!(dirError || dirServerError)}
+                      aria-describedby="workflow-working-directory-hint"
+                      value={workingDirectory}
+                      onChange={e => changeWorkingDirectory(e.target.value)}
+                      placeholder="cao-server's working directory"
+                      spellCheck={false}
+                      className={`mt-1 w-full rounded-lg border bg-gray-900 px-2 py-1 text-sm text-gray-200 font-mono ${dirError || dirServerError ? 'border-red-700' : 'border-gray-700'}`}
+                    />
+                    {dirError || dirServerError ? (
+                      <p id="workflow-working-directory-hint" className="mt-0.5 whitespace-pre-line text-xs text-red-400" role="alert">
+                        Working directory: {dirError || dirServerError}
+                      </p>
+                    ) : (
+                      <p id="workflow-working-directory-hint" className="mt-0.5 text-xs text-gray-500">
+                        The Python workflow's project root, as an absolute path.
+                        {projectInputKeys.length > 0 && ` ${projectInputKeys.join(', ')} follow${projectInputKeys.length === 1 ? 's' : ''} it.`}
+                      </p>
+                    )}
+                  </label>
+                </div>
+              )}
+
               {embedded && pristine.current && inputs.length === 1 && !inputs[0].key && !inputs[0].value ? (
                 <p className="text-xs text-gray-500" data-testid="run-form-no-inputs">
                   This workflow declares no inputs.{' '}
@@ -478,52 +730,8 @@ export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, em
               ) : (
               <div>
                 <span className="text-xs text-gray-400">Inputs</span>
-                <div className="mt-1 space-y-1.5">
-                  {inputs.map((row, i) => (
-                    <div key={i}>
-                      <div className="flex items-center gap-1.5">
-                        <input
-                          aria-label={`Input ${i + 1} name`}
-                          value={row.key}
-                          onChange={e => setRow(i, { key: e.target.value })}
-                          placeholder="name"
-                          className="w-28 shrink-0 rounded-lg border border-gray-700 bg-gray-900 px-2 py-1 text-sm text-gray-200 font-mono"
-                        />
-                        {row.type === 'bool' ? (
-                          <label className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-sm text-gray-300">
-                            <input
-                              type="checkbox"
-                              aria-label={`Input ${i + 1} value`}
-                              checked={row.value.trim().toLowerCase() === 'true'}
-                              onChange={e => setRow(i, { value: e.target.checked ? 'true' : 'false' })}
-                            />
-                            <span className="text-xs text-gray-500">{row.required ? 'bool, required' : 'bool'}</span>
-                          </label>
-                        ) : (
-                          <input
-                            aria-label={`Input ${i + 1} value`}
-                            aria-invalid={!!coerced[i].error}
-                            inputMode={row.type === 'int' ? 'numeric' : undefined}
-                            value={row.value}
-                            onChange={e => setRow(i, { value: e.target.value })}
-                            placeholder={row.required ? `value (required${row.type ? `, ${row.type}` : ''})` : row.type ? `value (${row.type})` : 'value'}
-                            className={`min-w-0 flex-1 rounded-lg border bg-gray-900 px-2 py-1 text-sm text-gray-200 ${coerced[i].error ? 'border-red-700' : 'border-gray-700'}`}
-                          />
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => removeRow(i)}
-                          aria-label={`Remove input ${i + 1}`}
-                          className="shrink-0 p-1 text-gray-500 hover:text-red-400"
-                        >
-                          <X size={14} aria-hidden="true" />
-                        </button>
-                      </div>
-                      {coerced[i].error && (
-                        <p className="mt-0.5 text-xs text-red-400" role="alert">{row.key}: {coerced[i].error}</p>
-                      )}
-                    </div>
-                  ))}
+                <div className="mt-1 space-y-2">
+                  {inputs.map((row, i) => (isAdvancedRow(row) ? null : renderRow(row, i)))}
                   <button
                     type="button"
                     onClick={addRow}
@@ -535,58 +743,40 @@ export function WorkflowLauncher({ reloadKey = 0, focus = null, onEdit, name, em
               </div>
               )}
 
-              {dirUnresolved && (
-                <p className="text-xs text-gray-500" role="status">
-                  Checking whether this workflow takes a working directory…
-                </p>
-              )}
-
-              {dirApplies && (
-                <label className="block">
-                  <span className="text-xs text-gray-400">Working directory (optional)</span>
-                  <input
-                    aria-label="Working directory"
-                    aria-invalid={!!(dirError || dirServerError)}
-                    aria-describedby="workflow-working-directory-hint"
-                    value={workingDirectory}
-                    onChange={e => { setWorkingDirectory(e.target.value); setDirServerError(null) }}
-                    placeholder="cao-server's working directory"
-                    spellCheck={false}
-                    className={`mt-1 w-full rounded-lg border bg-gray-900 px-2 py-1 text-sm text-gray-200 font-mono ${dirError || dirServerError ? 'border-red-700' : 'border-gray-700'}`}
-                  />
-                  {dirError || dirServerError ? (
-                    <p id="workflow-working-directory-hint" className="mt-0.5 whitespace-pre-line text-xs text-red-400" role="alert">
-                      Working directory: {dirError || dirServerError}
-                    </p>
-                  ) : (
-                    <p id="workflow-working-directory-hint" className="mt-0.5 text-xs text-gray-500">
-                      The Python workflow's project root, as an absolute path.
-                    </p>
-                  )}
-                </label>
-              )}
-
               {embedded ? (
-                <details className="text-xs text-gray-500" open={runId ? true : undefined}>
-                  <summary className="cursor-pointer select-none hover:text-gray-300">Run id (optional)</summary>
-                  <input
-                    aria-label="Run id"
-                    value={runId}
-                    onChange={e => setRunId(e.target.value)}
-                    placeholder="auto-generated"
-                    className="mt-1 w-full rounded-lg border border-gray-700 bg-gray-900 px-2 py-1 text-sm text-gray-200 font-mono"
-                  />
+                <details className="rounded-lg border border-gray-800 px-2 py-1.5 text-xs text-gray-500" open={advancedHasValue ? true : undefined} data-testid="advanced-settings">
+                  <summary className="cursor-pointer select-none hover:text-gray-300">
+                    Advanced settings{advancedRows.length ? ` (${advancedRows.map(([r]) => r.key).join(', ')}, run id)` : ' (run id)'}
+                  </summary>
+                  <div className="mt-2 space-y-2">
+                    {advancedRows.map(([row, i]) => renderRow(row, i))}
+                    <label className="block">
+                      <span className="text-xs text-gray-400">Run id (optional)</span>
+                      <input
+                        aria-label="Run id"
+                        value={runId}
+                        onChange={e => setRunId(e.target.value)}
+                        placeholder="auto-generated"
+                        className="mt-1 w-full rounded-lg border border-gray-700 bg-gray-900 px-2 py-1 text-sm text-gray-200 font-mono"
+                      />
+                    </label>
+                  </div>
                 </details>
               ) : (
-                <label className="block">
-                  <span className="text-xs text-gray-400">Run id (optional)</span>
-                  <input
-                    value={runId}
-                    onChange={e => setRunId(e.target.value)}
-                    placeholder="auto-generated"
-                    className="mt-1 w-full rounded-lg border border-gray-700 bg-gray-900 px-2 py-1 text-sm text-gray-200 font-mono"
-                  />
-                </label>
+                <>
+                  {advancedRows.length > 0 && (
+                    <div className="space-y-2">{advancedRows.map(([row, i]) => renderRow(row, i))}</div>
+                  )}
+                  <label className="block">
+                    <span className="text-xs text-gray-400">Run id (optional)</span>
+                    <input
+                      value={runId}
+                      onChange={e => setRunId(e.target.value)}
+                      placeholder="auto-generated"
+                      className="mt-1 w-full rounded-lg border border-gray-700 bg-gray-900 px-2 py-1 text-sm text-gray-200 font-mono"
+                    />
+                  </label>
+                </>
               )}
 
               {/* Run takes the full width; Validate and View spec share the row

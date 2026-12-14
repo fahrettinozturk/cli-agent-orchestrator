@@ -724,7 +724,9 @@ describe('RunResultPanel shows the last step\'s output', () => {
     const box = await screen.findByLabelText('Run report')
     expect(box).toHaveTextContent('"summary": "all stages passed"')
     expect(screen.queryByText(/partial/)).toBeNull()
-    expect(screen.getByText('/tmp/r.md')).toBeInTheDocument()
+    // Shown as the report path, and again in the readable report.
+    expect(screen.getAllByText('/tmp/r.md').length).toBeGreaterThan(0)
+    expect(screen.getByText(/Report:/)).toHaveTextContent('/tmp/r.md')
   })
 
   it.each(['failed', 'cancelled'])('shows a %s run\'s report marked partial', async state => {

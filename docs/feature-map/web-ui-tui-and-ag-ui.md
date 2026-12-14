@@ -35,17 +35,60 @@
   and cancelled runs; anything but a completed run is marked partial. It comes
   from `output` / `output_partial` on `GET /workflows/runs/{id}/result`
   (`workflow_run.output_json`, written by `script_runner._finalize`;
-  `web/src/components/workflow/RunResultPanel.tsx`).
+  `web/src/components/workflow/RunResultPanel.tsx`). A development report (the
+  shape Agent Bridge's `bridge_development` emits: `status`, `plan`, `cycles`)
+  is shown readable: overall status, problem, every warning, implementation
+  summary, changed files and whether HEAD moved, per correction cycle the
+  developer's own tests, the independent test run and the reviewer's verdict
+  and findings, the remaining blockers and recommended next steps. Any other
+  object is a key / value tree. The original JSON stays under "Original JSON",
+  and Copy report copies Markdown (development report) or the JSON
+  (`web/src/components/workflow/DevelopmentReport.tsx`).
+- The Workflows tab's run form (`WorkflowLauncher` embedded in
+  `WorkflowDetail`): writing inputs (`requirement`, `prompt`, `task`,
+  `description` and the like, or any value with a line break) get a large
+  resizable text area; the value is sent exactly as typed. A Python workflow's
+  form has a Project picker (saved and recently used directories, in this
+  browser's localStorage, `web/src/components/workflow/projects.ts`); picking
+  one fills the working directory and every repository input (`target_repo`,
+  `repo`, `project_dir` ...) with the same path, and editing the directory moves
+  those inputs along while they still name the old one. Start from a previous
+  run copies a run's exact inputs and working directory from
+  `GET /workflows/runs/{id}/launch`. Optional declared inputs and the run id sit
+  under Advanced settings, open by itself when one has a value.
+- While a run is live, the run page shows `RunNowPanel` under the run bar:
+  Running, Waiting for your approval (a gate is pending), Waiting for
+  permission (a step's terminal is `waiting_user_answer`) or Failed; each
+  running step's agent, elapsed time (`steps[].updated_at` for script steps),
+  latest agent activity and when the screen was last read. Activity is a change
+  in what the agent wrote with spinner, timer and footer rows and digits taken
+  out, so a repainting spinner is not activity. A waiting step is marked in the
+  step rail, and its prompt is shown with the provider's own answers from
+  `/answer-options` `choices` (Claude Code's numbered menu, Codex's approval
+  choices); a choice marked `persistent` (allows future requests, or another
+  permission mode) needs a second click. Answers go through the guarded
+  `/answer` with the status generation and prompt digest; arrow keys, Enter and
+  Esc too. Open interactive terminal is the fallback for anything else. The
+  page watches steps through `/steps/{id}/screen`, which now carries the
+  terminal's `status`, `status_generation`, `provider` and `agent_profile`
+  (`web/src/components/workflow/RunNowPanel.tsx`).
 - A Python run waiting at `await_approval` shows its gate on the run page, under
-  the run bar: the content (such as the architect's plan), the run's working
-  directory, the plan id, a note field, Approve and Reject (which asks again).
+  the run bar: the content (such as the architect's plan) rendered as a
+  document from its Markdown (headings, lists, long code blocks folded; built
+  as React elements, never HTML; `MarkdownDocument.tsx`) with "Exact text" for
+  the verbatim content the decision is bound to, the run's working directory,
+  the plan id and content sha256, a note field, Approve and Reject (which asks
+  again) in a bar under the plan.
   The decision is sent with the gate's binding as shown; a gate whose content
   changed meanwhile answers 409 `gate_changed`, and the page shows the new
   version. Decided gates stay as one line with their content behind a toggle.
   A run that stopped while it waited offers Approve & resume. Deciding sends
   the human approval key as `X-CAO-Approval-Key`; the browser gets it from the
-  `#approval=` link `cao-server` prints at startup, or from a field the gate
-  shows until it has one (`security/approval_key.py`, `web/src/auth.ts`)
+  `#approval=` link `cao-server` prints at startup, from the tab
+  `cao-server --open-approval-link` opens in the default browser once it
+  answers (loopback hosts only; the key goes to the browser, not the log), or
+  from a field the gate shows until it has one (`security/approval_key.py`,
+  `web/src/auth.ts`)
   (`web/src/components/workflow/HumanGatePanel.tsx`,
   `src/cli_agent_orchestrator/services/human_gate.py`).
 - `status_generation` versions the terminal status, but two different prompts
@@ -56,8 +99,11 @@
   (`src/cli_agent_orchestrator/api/main.py:6057`,
   `src/cli_agent_orchestrator/api/main.py:6141`).
 - Quick replies are one-tap answers for recognized prompts: Hermes once approval
-  and Codex's verified approval modal. Hermes numbered prompts, Claude Code menus,
-  and unknown prompts have no mapped quick replies; use the available navigation
+  and Codex's verified approval modal. `/answer` also takes a Claude Code menu
+  row's number, sent as that number key (never pasted with Enter), only for a
+  live numbered menu at the bottom of the screen; the run page offers those,
+  the phone bar does not yet. Hermes numbered prompts and unknown prompts have
+  no mapped quick replies; use the available navigation
   keys where appropriate or open the live terminal. Typed answers while waiting
   use guarded `/answer` only for mapped prompts; unmapped answers receive 422.
   Backends without `status_generation` direct phone users to the live terminal.
@@ -93,6 +139,10 @@ uv run --python 3.12 --all-extras pytest -q -o addopts='' -p no:cacheprovider te
 ```
 
 Expect the provider, stale-prompt, double-tap and write-scope cases to pass.
+For the Workflows tab run form, gate document, live status, inline answers and
+readable report, run
+`cd web && npm test -- src/test/workflow-ux-phase1.test.tsx` and
+`uv run pytest -q test/api/test_workflow_run_launch_route.py test/api/test_open_approval_link.py test/api/test_workflow_run_view_routes.py`.
 Observed on this branch: `60 passed, 2 warnings in 1.24s` (pytest command above with the isolated test temp root;
 warnings from existing Pydantic model config deprecations).
 With Node installed, run `cd web && npm test -- --run src/test/message-bar.test.tsx src/test/latest-output.test.tsx`.
@@ -139,6 +189,14 @@ waits and after a rejection), the shim and the panel to pass. Use Node 22, as
 CI does: under Node 23 vitest workers fail to start (`undici`).
 
 ## What usually lies
+
+- Symptom: the gate says "This browser is not authorized to approve yet"
+  although the approval link was opened. Cause: the key is stored per address;
+  `127.0.0.1:9889` and `localhost:9889` are different. Fix: open the UI at the
+  address the link uses (the panel names the address it is shown at).
+- Symptom: no answer buttons for a waiting Claude Code prompt. Cause: only a
+  numbered menu with its `❯` cursor row, numbered from 1 without gaps, maps;
+  anything else fails closed. Fix: Open interactive terminal.
 
 - Symptom: Approve answers "The approval key was refused" after a reinstall or
   on a new machine. Cause: the browser holds a key from another CAO home, or

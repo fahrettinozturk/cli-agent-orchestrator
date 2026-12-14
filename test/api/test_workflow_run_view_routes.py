@@ -218,7 +218,17 @@ def test_screen_returns_a_read_only_plain_text_capture(client, monkeypatch):
     resp = _screen(client)
     assert resp.status_code == 200
     body = resp.json()
-    assert set(body) == {"terminal_id", "text", "truncated", "redacted", "captured_at"}
+    assert set(body) == {
+        "terminal_id",
+        "text",
+        "truncated",
+        "redacted",
+        "captured_at",
+        "status",
+        "status_generation",
+        "provider",
+        "agent_profile",
+    }
     assert body["terminal_id"] == _TERMINAL
     assert body["text"] == "MockCli ready.\n> MOCK: working"
     assert (body["truncated"], body["redacted"]) == (False, False)
@@ -555,3 +565,42 @@ def test_the_envelope_fixture_is_the_shape_the_engine_stores():
     """Guard for the tests above: they seed exactly what ``build_envelope`` produces."""
     stored = json.loads(serialise_envelope(build_envelope("x", "completed", _TERMINAL)))
     assert set(stored) == {"last_message", "status", "terminal_id", "truncated", "redacted"}
+
+
+def test_screen_carries_the_terminal_status_for_the_run_view(client, monkeypatch):
+    """The run view tells a working agent from one waiting at a prompt through this route,
+    without reading terminal routes; the status generation is what an answer must quote."""
+    from cli_agent_orchestrator.api import main as api_main
+
+    _seed()
+    _live_terminal(
+        monkeypatch, _ReadOnlyBackend("$ x\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n")
+    )
+    monkeypatch.setattr(
+        api_main.terminal_service,
+        "get_terminal",
+        lambda tid: {
+            "status": "waiting_user_answer",
+            "status_generation": 4,
+            "provider": "claude_code",
+            "agent_profile": "bridge_developer",
+        },
+    )
+    body = _screen(client).json()
+    assert (body["status"], body["status_generation"]) == ("waiting_user_answer", 4)
+    assert (body["provider"], body["agent_profile"]) == ("claude_code", "bridge_developer")
+
+
+def test_screen_still_answers_when_the_status_cannot_be_read(client, monkeypatch):
+    from cli_agent_orchestrator.api import main as api_main
+
+    _seed()
+    _live_terminal(monkeypatch, _ReadOnlyBackend("$ x\nworking\n"))
+
+    def boom(tid):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(api_main.terminal_service, "get_terminal", boom)
+    resp = _screen(client)
+    assert resp.status_code == 200
+    assert resp.json()["status"] is None

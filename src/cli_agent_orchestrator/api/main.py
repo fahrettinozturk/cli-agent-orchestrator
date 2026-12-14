@@ -225,6 +225,7 @@ from cli_agent_orchestrator.services.prompt_answer_service import (
     HermesNumberedAnswerUnavailableError,
     UnsupportedPromptAnswerError,
     dispatch_http_prompt_chip,
+    prompt_answer_choices,
     prompt_chip_answers,
     validate_answer,
 )
@@ -1241,6 +1242,10 @@ class StepInspection(BaseModel):
     reprompted: Optional[int] = None
     call_fingerprint: Optional[str] = None
     result: Optional[StepResultView] = None
+    # When the step's journal row last changed state (ISO-8601 UTC): for a running step,
+    # when it started running. The web UI's elapsed time for a script step, whose run
+    # emits no step events. Additive; ``None`` for a step with no durable row yet.
+    updated_at: Optional[str] = None
 
 
 class StepScreenView(BaseModel):
@@ -1256,6 +1261,14 @@ class StepScreenView(BaseModel):
     truncated: bool
     redacted: bool
     captured_at: str
+    # The terminal's live status, so the run view can tell a working agent from one
+    # waiting at a prompt (``waiting_user_answer``) without reading terminal routes.
+    # ``status_generation`` is what an answer must quote (POST /terminals/{id}/answer).
+    # Best effort and additive: ``None`` when the status could not be read.
+    status: Optional[str] = None
+    status_generation: Optional[int] = None
+    provider: Optional[str] = None
+    agent_profile: Optional[str] = None
 
 
 class StepTranscriptView(BaseModel):
@@ -6090,14 +6103,35 @@ _answered_generations: Dict[str, int] = {}
 _prompt_answer_server_run_id = uuid.uuid4().hex
 
 
+def _prompt_screen(terminal_id: str, terminal: Dict) -> str:
+    """The text a prompt answer is offered from, checked against and bound to.
+
+    Claude Code keeps redrawing a waiting permission dialog: its raw stream
+    grows about once a second and its tail is often a partial redraw. For it
+    the rendered pane is read instead, which stays the same while the same
+    dialog is on screen. Other providers keep the raw stream.
+    """
+    if terminal.get("provider") == "claude_code":
+        rendered = terminal_service.get_rendered_output_context(terminal_id)
+        if isinstance(rendered, str) and rendered.strip():
+            return rendered
+    return terminal_service.get_output(terminal_id)
+
+
 def _prompt_digest(terminal: Dict, output: str) -> str:
     from cli_agent_orchestrator.utils.text import strip_terminal_escapes
 
     window = [line for line in strip_terminal_escapes(output).splitlines()[-30:] if line.strip()][
         -8:
     ]
+    # Claude Code's redraws advance output_generation under an unchanged dialog,
+    # so for it the digest binds the rendered prompt text alone (the status
+    # generation, server run and one-answer-per-generation checks still apply).
+    output_generation = (
+        None if terminal.get("provider") == "claude_code" else terminal.get("output_generation")
+    )
     snapshot = json.dumps(
-        [terminal.get("provider"), terminal.get("output_generation"), window],
+        [terminal.get("provider"), output_generation, window],
         ensure_ascii=False,
     )
     return hashlib.sha256(snapshot.encode("utf-8")).hexdigest()
@@ -6132,9 +6166,13 @@ async def terminal_answer_options(
                 terminal = terminal_service.get_terminal(terminal_id)
                 if terminal.get("status") != "waiting_user_answer":
                     return {"answers": []}
-                output = terminal_service.get_output(terminal_id)
+                output = _prompt_screen(terminal_id, terminal)
+                provider = terminal.get("provider", "")
                 return {
-                    "answers": prompt_chip_answers(terminal.get("provider", ""), output),
+                    "answers": prompt_chip_answers(provider, output),
+                    # The same answers with the provider's own labels; Claude Code's
+                    # numbered menu is offered here only (``answers`` stays as it was).
+                    "choices": prompt_answer_choices(provider, output),
                     "prompt_digest": _prompt_digest(terminal, output),
                     "server_run_id": _prompt_answer_server_run_id,
                 }
@@ -6176,7 +6214,7 @@ async def answer_terminal_prompt(
                 raise HTTPException(status_code=409, detail="This prompt has already been answered")
             if body.prompt_digest is None or body.server_run_id is None:
                 raise HTTPException(status_code=409, detail="The visible prompt has changed")
-            output = terminal_service.get_output(terminal_id)
+            output = _prompt_screen(terminal_id, terminal)
             if (
                 body.server_run_id != _prompt_answer_server_run_id
                 or body.prompt_digest != _prompt_digest(terminal, output)
@@ -6221,7 +6259,7 @@ async def answer_terminal_prompt(
                     }
                 else:
                     assert body.answer is not None
-                    if terminal.get("provider") not in {"hermes", "codex"}:
+                    if terminal.get("provider") not in {"hermes", "codex", "claude_code"}:
                         raise UnsupportedPromptAnswerError("unsupported_prompt_answer")
                     result = dispatch_http_prompt_chip(
                         terminal_id,
@@ -8954,6 +8992,65 @@ async def submit_workflow_run_endpoint(
     return {"run_id": run_id, "state": RunState.RUNNING.value, "links": _run_links(run_id)}
 
 
+class RunLaunchView(BaseModel):
+    """What a run was started with, so the web UI can start another run like it.
+
+    ``inputs`` are the run's inputs exactly as submitted (a multi-line requirement keeps
+    its line breaks), and ``working_directory`` is a script run's project root, or
+    ``None`` for a YAML run or a run recorded before the snapshot kept it.
+    """
+
+    run_id: str
+    workflow_name: str
+    tier: str
+    inputs: Dict[str, Any] = Field(default_factory=dict)
+    working_directory: Optional[str] = None
+
+
+def _run_launch_view(row: Any) -> RunLaunchView:
+    inputs: Dict[str, Any] = {}
+    try:
+        parsed = json.loads(row.inputs_json or "{}")
+        if isinstance(parsed, dict):
+            inputs = parsed
+    except (TypeError, ValueError):
+        pass
+    working_directory: Optional[str] = None
+    if row.tier == "script":
+        try:
+            snapshot = json.loads(row.spec_snapshot or "{}")
+            value = snapshot.get("working_directory") if isinstance(snapshot, dict) else None
+            working_directory = value if isinstance(value, str) else None
+        except (TypeError, ValueError):
+            pass
+    return RunLaunchView(
+        run_id=row.run_id,
+        workflow_name=row.workflow_name,
+        tier=row.tier,
+        inputs=inputs,
+        working_directory=working_directory,
+    )
+
+
+@app.get("/workflows/runs/{run_id}/launch", response_model=RunLaunchView)
+async def get_workflow_run_launch_endpoint(
+    run_id: str,
+    _scopes: List[str] = Depends(require_any_scope(SCOPE_READ, SCOPE_WRITE, SCOPE_ADMIN)),
+) -> RunLaunchView:
+    """A run's workflow, inputs and working directory, for "Run again" in the web UI.
+
+    Read-only and on the same scopes as the run inspection, which already serves the
+    run's step output. The inputs are returned verbatim, unlike the diagnostics
+    bundle's escaped copy, because reusing them must reproduce them exactly.
+    """
+    from cli_agent_orchestrator.services import workflow_journal
+
+    row = await asyncio.to_thread(workflow_journal.get_run, run_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown run '{run_id}'")
+    return _run_launch_view(row)
+
+
 @app.get("/workflows/runs/{run_id}", response_model=RunInspection)
 async def get_workflow_run_endpoint(
     run_id: str,
@@ -9081,6 +9178,7 @@ async def get_workflow_run_endpoint(
                 reprompted=srow.reprompted if srow else None,
                 call_fingerprint=srow.call_fingerprint if srow else None,
                 result=_step_result_view(srow.result_json) if srow else None,
+                updated_at=srow.updated_at if srow else None,
             )
         )
         seen.add(st.id)
@@ -9099,6 +9197,7 @@ async def get_workflow_run_endpoint(
                 reprompted=srow.reprompted,
                 call_fingerprint=srow.call_fingerprint,
                 result=_step_result_view(srow.result_json),
+                updated_at=srow.updated_at,
             )
         )
 
@@ -9210,12 +9309,24 @@ async def get_workflow_step_screen_endpoint(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="failed to capture the step's screen",
         )
+    live: Dict[str, Any] = {}
+    try:
+        record = await asyncio.to_thread(terminal_service.get_terminal, capture.terminal_id)
+        live = {
+            "status": record.get("status"),
+            "status_generation": record.get("status_generation"),
+            "provider": record.get("provider"),
+            "agent_profile": record.get("agent_profile"),
+        }
+    except Exception:
+        logger.debug("status for run '%s' step '%s' unavailable", run_id, step_id, exc_info=True)
     return StepScreenView(
         terminal_id=capture.terminal_id,
         text=capture.text,
         truncated=capture.truncated,
         redacted=capture.redacted,
         captured_at=capture.captured_at,
+        **live,
     )
 
 
@@ -13514,6 +13625,81 @@ if (WEB_DIST / "index.html").exists():
     app.mount("/", StaticFiles(directory=str(WEB_DIST), html=True), name="web")
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+
+
+def _open_approval_link_when_ready(
+    host: str,
+    port: int,
+    *,
+    open_url: Optional[Callable[[str], bool]] = None,
+    wait_s: float = 30.0,
+) -> Optional[threading.Thread]:
+    """Open the approval link in this machine's default browser once the server answers.
+
+    Opt-in (``cao-server --open-approval-link``). The person who starts cao-server is the
+    one who approves, so the browser that opens on their desktop is theirs: it is
+    authorised without anyone copying a key out of a terminal. Only for a loopback
+    host, so a server bound to a network address never pushes its key into a browser
+    link meant for another machine. The key is passed to the browser, never printed
+    or logged here; on macOS ``webbrowser`` hands the URL to ``osascript`` on stdin, not
+    in a process argument. Returns the waiting thread, or ``None`` when nothing opens.
+    """
+    from cli_agent_orchestrator.security import approval_key
+
+    if host not in _LOOPBACK_HOSTS:
+        print(
+            "--open-approval-link: not opened, because the server is not bound to a loopback host.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    try:
+        key = approval_key.load_or_create()
+    except approval_key.ApprovalKeyUnavailableError:
+        return None  # _print_approval_link already reported it
+    shown_host = (
+        "localhost"
+        if host == "localhost"
+        else ("[::1]" if host in ("::1", "[::1]") else "127.0.0.1")
+    )
+    url = f"http://{shown_host}:{port}/#approval={key}"
+    if open_url is None:
+        import webbrowser
+
+        open_url = webbrowser.open
+
+    def wait_then_open() -> None:
+        import urllib.request
+
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"http://{shown_host}:{port}/health", timeout=2):
+                    break
+            except Exception:
+                time.sleep(0.5)
+        else:
+            return
+        try:
+            opened = open_url(url)
+        except Exception:
+            opened = False
+        print(
+            (
+                "Opened the approval link in your default browser."
+                if opened
+                else "Could not open a browser; open the approval link above instead."
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+
+    thread = threading.Thread(target=wait_then_open, name="cao-open-approval-link", daemon=True)
+    thread.start()
+    return thread
+
+
 def _print_approval_link(host: str, port: int) -> None:
     """Print the browser link that carries the human approval key (once per start).
 
@@ -13559,6 +13745,14 @@ def main():
         choices=["tmux", "herdr", "herdr-app"],
         default=None,
         help="Terminal backend to use, overriding terminal_backend in config.json",
+    )
+    parser.add_argument(
+        "--open-approval-link",
+        action="store_true",
+        help=(
+            "Once the server is up, open the human approval link in this machine's default "
+            "browser, so it can approve workflow plans without copying the key (loopback hosts only)"
+        ),
     )
     parser.add_argument(
         "--decision",
@@ -13635,6 +13829,8 @@ def main():
 
     install_uvicorn_exit_hook()
     _print_approval_link(host, port)
+    if args.open_approval_link:
+        _open_approval_link_when_ready(host, port)
     uvicorn.run(
         app,
         host=host,
